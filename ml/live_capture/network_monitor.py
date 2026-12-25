@@ -185,7 +185,8 @@ class LiveConnectionTracker:
     when connections close or when a timeout expires.
     """
 
-    CONNECTION_TIMEOUT = 30.0  # seconds before an idle connection is flushed
+    CONNECTION_TIMEOUT = 15.0  # seconds before an idle connection is flushed
+    HALF_OPEN_TIMEOUT = 6.0    # seconds before an uncompleted SYN/ICMP flow flushes
 
     def __init__(self):
         self._connections: dict[str, dict[str, Any]] = {}
@@ -207,7 +208,7 @@ class LiveConnectionTracker:
 
     @staticmethod
     def _conn_key(pkt) -> str | None:
-        """Build a connection key from a packet."""
+        """Build a canonical bidirectional 5-tuple key from a packet."""
         if not pkt.haslayer(IP):
             return None
         ip = pkt[IP]
@@ -225,7 +226,11 @@ class LiveConnectionTracker:
             dport = 0
         else:
             return None
-        return f"{ip.src}:{sport}->{ip.dst}:{dport}/{proto}"
+        ep_a = (ip.src, sport)
+        ep_b = (ip.dst, dport)
+        if ep_a <= ep_b:
+            return f"{ep_a[0]}:{ep_a[1]}<->{ep_b[0]}:{ep_b[1]}/{proto}"
+        return f"{ep_b[0]}:{ep_b[1]}<->{ep_a[0]}:{ep_a[1]}/{proto}"
 
     def process_packet(self, pkt) -> dict[str, Any] | None:
         """Process a packet, return a completed event if connection closes."""
@@ -238,6 +243,11 @@ class LiveConnectionTracker:
         now = time.time()
 
         if key not in self._connections:
+            # Skip orphan teardown/reset packets from connections opened before capture started
+            if pkt.haslayer(TCP):
+                init_flags = str(pkt[TCP].flags)
+                if (("R" in init_flags) or ("F" in init_flags and "A" in init_flags)) and "S" not in init_flags:
+                    return None
             proto = "tcp" if pkt.haslayer(TCP) else "udp" if pkt.haslayer(UDP) else "icmp"
             self._connections[key] = {
                 "src_ip": ip.src,
@@ -295,7 +305,10 @@ class LiveConnectionTracker:
         timed_out = []
         for key in list(self._connections.keys()):
             conn = self._connections[key]
-            if now - conn["last_time"] > self.CONNECTION_TIMEOUT:
+            idle = now - conn["last_time"]
+            is_half_open = conn["proto"] != "tcp" or self._derive_flag(conn) in ("S0", "OTH")
+            limit = self.HALF_OPEN_TIMEOUT if is_half_open else self.CONNECTION_TIMEOUT
+            if idle > limit:
                 event = self._complete_connection(key)
                 if event:
                     timed_out.append(event)
@@ -354,8 +367,8 @@ class LiveConnectionTracker:
         event["srv_count"] = len(same_srv)
 
         n = len(same_dst) or 1
-        # serror_rate
-        syn_errors = [c for c in same_dst if c["flag"] in ("S0", "REJ")]
+        # serror_rate tracks SYN errors (S0); REJ resets belong to rerror_rate
+        syn_errors = [c for c in same_dst if c["flag"] == "S0"]
         event["serror_rate"] = round(len(syn_errors) / n, 4)
         event["srv_serror_rate"] = event["serror_rate"]
 
@@ -380,12 +393,15 @@ class LiveConnectionTracker:
         event["dst_host_srv_rerror_rate"] = event["srv_rerror_rate"]
 
     def _guess_service(self, pkt) -> str:
-        """Map destination port to NSL-KDD service name."""
-        port = 0
+        """Map destination/source port to NSL-KDD service name."""
+        dport = 0
+        sport = 0
         if pkt.haslayer(TCP):
-            port = pkt[TCP].dport
+            dport = pkt[TCP].dport
+            sport = pkt[TCP].sport
         elif pkt.haslayer(UDP):
-            port = pkt[UDP].dport
+            dport = pkt[UDP].dport
+            sport = pkt[UDP].sport
 
         service_map = {
             80: "http", 443: "http", 8080: "http", 8443: "http",
@@ -399,7 +415,7 @@ class LiveConnectionTracker:
             3306: "other", 5432: "other",
             6379: "other", 27017: "other",
         }
-        return service_map.get(port, "other")
+        return service_map.get(dport) or service_map.get(sport) or "other"
 
     def _derive_flag(self, conn: dict) -> str:
         """Derive NSL-KDD flag from TCP flags seen."""
@@ -408,12 +424,12 @@ class LiveConnectionTracker:
             return "SF"
 
         flags_str = " ".join(flags)
-        if "S" in flags_str and "A" not in flags_str and "F" not in flags_str:
+        if "S" in flags_str and "A" not in flags_str and "F" not in flags_str and "R" not in flags_str:
             return "S0"
         if "R" in flags_str:
-            if "S" in flags_str and "A" in flags_str:
-                return "RSTO"
-            return "REJ"
+            # Connection rejected before SYN+ACK -> REJ; reset after SYN+ACK -> RSTO
+            has_syn_ack = any("S" in f and "A" in f for f in flags)
+            return "RSTO" if has_syn_ack else "REJ"
         if "F" in flags_str and "A" in flags_str:
             return "SF"
         if "S" in flags_str and "A" in flags_str:

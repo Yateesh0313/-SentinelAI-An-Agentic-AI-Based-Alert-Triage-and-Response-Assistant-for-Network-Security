@@ -454,13 +454,33 @@ def run_pipeline(raw_event: dict, context: dict | None = None) -> dict:
 
     result = graph.invoke(initial_state)
 
+    triage = result.get("triage_explanation", "")
+    severity = result.get("severity_level", "UNKNOWN")
+    justification = result.get("severity_justification", "")
+    action = result.get("response_action", "flag_for_review")
+    techniques = result.get("attack_techniques", [])
+    err = result.get("error", "")
+
+    # Automatically fall back to deterministic heuristic triage if an LLM node
+    # fails (e.g. Groq 429 daily quota / timeout) instead of surfacing UNKNOWN.
+    if err or severity == "UNKNOWN" or not triage:
+        fb = heuristic_triage(raw_event, context=context)
+        return {
+            "triage": fb["triage"],
+            "attack_techniques": fb.get("attack_techniques") or techniques,
+            "severity": fb["severity"],
+            "severity_justification": fb["severity_justification"],
+            "recommended_action": fb["recommended_action"],
+            "error": err,
+        }
+
     return {
-        "triage": result.get("triage_explanation", ""),
-        "attack_techniques": result.get("attack_techniques", []),
-        "severity": result.get("severity_level", "UNKNOWN"),
-        "severity_justification": result.get("severity_justification", ""),
-        "recommended_action": result.get("response_action", "flag_for_review"),
-        "error": result.get("error", ""),
+        "triage": triage,
+        "attack_techniques": techniques,
+        "severity": severity,
+        "severity_justification": justification,
+        "recommended_action": action,
+        "error": err,
     }
 
 
@@ -487,11 +507,69 @@ def heuristic_triage(raw_event: dict, context: dict | None = None) -> dict:
         attack_techniques
     """
     ctx = context or raw_event.get("context") or {}
+    h_meta = ctx.get("honeypot_meta") or raw_event.get("honeypot_meta") or {}
     s_meta = ctx.get("suricata_meta") or raw_event.get("suricata_meta") or {}
     n_meta = ctx.get("network_meta") or raw_event.get("network_meta") or {}
 
-    # If context is present, derive severity, action and plain-English text from category/signature
-    if s_meta or n_meta:
+    # Direct decoy honeypot probe context
+    if h_meta:
+        src_ip = str(h_meta.get("src_ip") or n_meta.get("src_ip") or "unknown")
+        src_port = h_meta.get("src_port") or n_meta.get("src_port") or 0
+        dst_port = h_meta.get("dst_port") or n_meta.get("dst_port") or 8899
+        probe_text = str(h_meta.get("probe_text") or "").strip()
+        probe_len = int(h_meta.get("probe_bytes_len") or len(probe_text) or 0)
+        probe_low = probe_text.lower()
+        techniques = map_attack_techniques(raw_event, context=ctx)
+        if not techniques:
+            techniques = [{"id": "T1046", "name": "Network Service Discovery"}]
+
+        exploit_markers = ("uid=0", "cmd=", "/etc/passwd", "/bin/sh", "union select", "<script", "powershell", "wget ", "curl ", "admin")
+        has_exploit = any(tok in probe_low for tok in exploit_markers)
+
+        if has_exploit:
+            if not any(t.get("id") == "T1059" for t in techniques):
+                techniques.append({"id": "T1059", "name": "Command and Scripting Interpreter"})
+            severity = "Critical"
+            action = "block_ip"
+            preview = probe_text.splitlines()[0][:90]
+            justification = f"Unauthorized exploit/command payload detected on decoy honeypot port {dst_port} from {src_ip}."
+            triage_text = (
+                f"Remote host {src_ip}:{src_port} connected to SentinelAI's decoy honeypot listener on port {dst_port} "
+                f"and sent active command/exploit probe data ('{preview}'). Because legitimate users never interact "
+                f"with decoy honeypot traps, this confirms deliberate intrusion probing. Block source IP {src_ip} immediately."
+            )
+        elif probe_len > 0:
+            severity = "High"
+            action = "block_ip"
+            preview = probe_text.splitlines()[0][:90]
+            justification = f"Unauthorized service probe ({probe_len} bytes) targeting decoy honeypot port {dst_port} from {src_ip}."
+            triage_text = (
+                f"Remote host {src_ip}:{src_port} connected directly to decoy honeypot port {dst_port} and transmitted "
+                f"probe payload data ('{preview}'). Any inbound interaction with a honeypot trap indicates active scanning "
+                f"or unauthorized access attempts. We recommend blocking source IP {src_ip}."
+            )
+        else:
+            severity = "Medium"
+            action = "flag_for_review"
+            justification = f"Unauthorized TCP handshake probe targeting decoy honeypot port {dst_port} from {src_ip}."
+            triage_text = (
+                f"Remote host {src_ip}:{src_port} opened a TCP connection to decoy honeypot port {dst_port} without sending "
+                f"application data, matching automated port-reachability probing. Flag {src_ip} for analyst review and monitor "
+                f"for follow-up exploit payloads."
+            )
+
+        tags = ", ".join(f"{t['id']} — {t['name']}" for t in techniques)
+        triage_text += f"\n[Ref: {tags}]"
+        return {
+            "triage": triage_text,
+            "severity": severity,
+            "severity_justification": justification,
+            "recommended_action": action,
+            "attack_techniques": techniques,
+        }
+
+    # If Suricata context is present, derive severity, action and plain-English text from category/signature
+    if s_meta:
         sig = str(s_meta.get("signature") or "Unknown Signature")
         cat = str(s_meta.get("category") or "Unknown Category")
         suricata_sev = s_meta.get("severity_label") or ("Critical" if s_meta.get("severity") == 1 else "High" if s_meta.get("severity") == 2 else "Medium" if s_meta.get("severity") == 3 else "Low")
@@ -654,8 +732,8 @@ def heuristic_triage(raw_event: dict, context: dict | None = None) -> dict:
         )
         action = "isolate_host"
 
-    # HIGH: SYN flood / connection-reset storm
-    elif serror_rate > 0.70 and count > 50:
+    # HIGH: SYN flood / multi-port half-open scan burst
+    elif serror_rate > 0.70 and count >= 5:
         severity = "High"
         triage_text = (
             f"A denial-of-service SYN flood attack was detected targeting the {service} service. "
@@ -686,7 +764,7 @@ def heuristic_triage(raw_event: dict, context: dict | None = None) -> dict:
         action = "block_ip"
 
     # MEDIUM: port scanning
-    elif diff_srv_rate > 0.50 and count > 10:
+    elif diff_srv_rate > 0.50 and count >= 6:
         severity = "Medium"
         triage_text = (
             f"An automated port scan was detected across {int(count)} connection attempts over {protocol.upper()}, "

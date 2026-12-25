@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 import time
@@ -49,6 +50,19 @@ _IPAPI_MIN_INTERVAL: float = 1.4       # ip-api.com: 45 req/min ≈ 1 every 1.33
 # In-memory caches  (IP → result dict)
 _reputation_cache: dict[str, dict[str, Any]] = {}
 _geolocation_cache: dict[str, dict[str, Any]] = {}
+
+
+def _classify_special_ip(ip: str) -> str | None:
+    """Return 'loopback', 'private', or None if globally routable / unparseable."""
+    try:
+        addr = ipaddress.ip_address(ip.strip())
+        if addr.is_loopback:
+            return "loopback"
+        if addr.is_private or addr.is_link_local or addr.is_multicast or addr.is_reserved:
+            return "private"
+    except ValueError:
+        return None
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +117,19 @@ async def get_ip_reputation(ip: str) -> dict[str, Any]:
     # Check cache first
     if ip in _reputation_cache:
         return _reputation_cache[ip]
+
+    special = _classify_special_ip(ip)
+    if special:
+        result = {
+            "ip": ip,
+            "abuse_confidence_score": 0,
+            "total_reports": 0,
+            "country_code": None,
+            "isp": "Local / Private Network",
+            "source": "local-subnet",
+        }
+        _reputation_cache[ip] = result
+        return result
 
     # No API key → can't query
     if not ABUSEIPDB_API_KEY:
@@ -189,6 +216,24 @@ async def get_geolocation(ip: str) -> dict[str, Any]:
     # Check cache first
     if ip in _geolocation_cache:
         return _geolocation_cache[ip]
+
+    special = _classify_special_ip(ip)
+    if special:
+        result = {
+            "ip": ip,
+            "country": "Local / Private Network",
+            "country_code": None,
+            "city": "Loopback" if special == "loopback" else "LAN Subnet",
+            "region": "Internal Network",
+            "lat": None,
+            "lon": None,
+            "isp": "Local Interface",
+            "org": None,
+            "timezone": None,
+            "source": "local-subnet",
+        }
+        _geolocation_cache[ip] = result
+        return result
 
     # Rate-limit throttle (45 req/min for ip-api.com)
     now = time.monotonic()
@@ -284,4 +329,63 @@ async def enrich_ip(raw_event: dict[str, Any], *, real_ip: str | None = None) ->
         "ip_type": ip_type,
         "reputation": reputation,
         "geolocation": geolocation,
+    }
+
+
+async def enrich_ips_batch(ips: list[str], *, timeout: float = 3.0) -> dict[str, dict[str, Any]]:
+    """Pre-populate geolocation cache for up to 100 unique IPs via ip-api.com/batch.
+
+    Special/private IPs are populated locally; only public uncached IPs hit the network.
+    Never raises — fails gracefully if offline or rate-limited.
+    """
+    unique: list[str] = []
+    seen: set[str] = set()
+    for raw_ip in ips:
+        ip = (raw_ip or "").strip()
+        if not ip or ip in seen:
+            continue
+        seen.add(ip)
+        if _classify_special_ip(ip):
+            await get_geolocation(ip)
+            continue
+        if ip not in _geolocation_cache:
+            unique.append(ip)
+
+    if unique:
+        batch_slice = unique[:100]
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(
+                    "http://ip-api.com/batch",
+                    params={"fields": "status,message,query,country,countryCode,regionName,city,lat,lon,isp,org,timezone"},
+                    json=[{"query": ip} for ip in batch_slice],
+                )
+                resp.raise_for_status()
+                for item in resp.json():
+                    q_ip = item.get("query")
+                    if not q_ip:
+                        continue
+                    if item.get("status") == "success":
+                        _geolocation_cache[q_ip] = {
+                            "ip": q_ip,
+                            "country": item.get("country", ""),
+                            "country_code": item.get("countryCode", ""),
+                            "city": item.get("city", ""),
+                            "region": item.get("regionName", ""),
+                            "lat": item.get("lat", 0.0),
+                            "lon": item.get("lon", 0.0),
+                            "isp": item.get("isp", ""),
+                            "org": item.get("org", ""),
+                            "timezone": item.get("timezone", ""),
+                            "source": "ip-api.com",
+                        }
+        except Exception as exc:
+            print(f"  [enrichment] Batch GeoIP warning: {exc}")
+
+    return {
+        ip: _geolocation_cache.get(ip, {
+            "ip": ip, "country": None, "country_code": None, "city": None,
+            "region": None, "lat": None, "lon": None, "isp": None, "source": "unavailable",
+        })
+        for ip in seen
     }

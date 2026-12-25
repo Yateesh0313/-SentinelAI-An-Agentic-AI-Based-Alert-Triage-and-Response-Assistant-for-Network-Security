@@ -171,3 +171,23 @@ def test_suricata_pcap_replay_end_to_end(tmp_path):
     assert alerts[0]["suricata_meta"]["severity_label"] == "Critical"
     assert alerts[0]["suricata_meta"]["tactic"] == "Initial Access"
 
+
+def test_resolve_suricata_target_windows_ip_resolution():
+    """Verify Windows interface names resolve to IPv4 addresses while explicit IPs stay intact."""
+    from unittest.mock import patch
+    import main
+
+    fake_ifaces = [
+        {"name": "Wi-Fi", "ip": "10.175.70.180", "type": "wifi", "active": True, "is_default": True},
+        {"name": "Local Area Connection* 9", "ip": "192.168.137.1", "type": "other", "active": True, "is_default": False},
+    ]
+    with patch.object(main.platform, "system", return_value="Windows"):
+        with patch.object(main, "detect_interfaces", return_value=fake_ifaces):
+            with patch.object(main, "get_default_interface", return_value=fake_ifaces[0]):
+                assert main._resolve_suricata_target("Wi-Fi") == "10.175.70.180"
+                assert main._resolve_suricata_target(None) == "10.175.70.180"
+                assert main._resolve_suricata_target("127.0.0.1") == "10.175.70.180"
+                assert main._resolve_suricata_target("192.168.137.1") == "192.168.137.1"
+                assert main._resolve_suricata_target("Local Area Connection* 9") == "192.168.137.1"
+
+

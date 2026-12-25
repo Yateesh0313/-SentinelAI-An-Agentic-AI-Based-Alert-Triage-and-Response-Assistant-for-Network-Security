@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, useCallback } from "react";
+import { getApiBase, getWsUrl, getStoredToken, clearSessionAndRedirect } from "@/lib/api";
 
 export interface AttackTechnique {
   id: string;
@@ -145,6 +146,13 @@ export interface SentinelEvent {
   risk_classification?: string | null;
   risk_signals?: Record<string, unknown> | null;
   ml_confidence_note?: string;
+  source_ip?: string | null;
+  destination_ip?: string | null;
+  source_port?: number | string | null;
+  destination_port?: number | string | null;
+  attack_category?: string | null;
+  timestamp?: string;
+  _uiKey?: string;
 }
 
 interface StatusUpdate {
@@ -156,32 +164,40 @@ interface StatusUpdate {
 }
 
 const MAX_EVENTS = 50;
-const WS_URL = "ws://localhost:8000/ws";
-const API_BASE = "http://localhost:8000";
 const RECONNECT_DELAY_MS = 3000;   // wait 3s before retry
 const MAX_RECONNECT_ATTEMPTS = 10; // give up after 10 tries (~30s)
 
-// ── Auth helpers ───────────────────────────────────────────────────────────────
-function getToken(): string {
-  if (typeof window === "undefined") return "";
-  return localStorage.getItem("sentinel_token") ?? "";
+let _uidSeq = 0;
+function ensureUiKey(ev: SentinelEvent): SentinelEvent {
+  if (ev._uiKey) return ev;
+  _uidSeq += 1;
+  return {
+    ...ev,
+    _uiKey: ev.event_id ? `ev-${ev.event_id}` : `live-${ev.source || "ev"}-${ev.event_index}-${_uidSeq}`,
+  };
 }
 
+// ── Auth helpers ───────────────────────────────────────────────────────────────
 function authHeaders(): Record<string, string> {
-  const token = getToken();
+  const token = getStoredToken();
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 async function authedFetch(url: string, options: RequestInit = {}): Promise<Response> {
-  return fetch(url, {
+  const res = await fetch(url, {
     ...options,
     headers: { ...authHeaders(), ...(options.headers ?? {}) },
   });
+  if (res.status === 401) {
+    clearSessionAndRedirect();
+  }
+  return res;
 }
 
 // ── Hook ───────────────────────────────────────────────────────────────────────
 export function useSentinelWS() {
   const [events, setEvents]               = useState<SentinelEvent[]>([]);
+  const [statsTick, setStatsTick]         = useState(0);
   const [connected, setConnected]         = useState(false);
   const [replaying, setReplaying]         = useState(false);
   const [honeypotRunning, setHoneypotRunning] = useState(false);
@@ -206,14 +222,18 @@ export function useSentinelWS() {
   // ── WebSocket connect (with auto-reconnect) ───────────────────────────────
   const connect = useCallback(() => {
     if (unmounted.current) return;
+    const token = getStoredToken();
+    if (!token) {
+      setWsStatus("failed");
+      return;
+    }
     if (wsRef.current && wsRef.current.readyState === WebSocket.CONNECTING) return;
 
     setWsStatus(reconnectAttempts.current > 0 ? "reconnecting" : "connecting");
 
     let ws: WebSocket;
     try {
-      const token = getToken();
-      const wsUrl = token ? `${WS_URL}?token=${encodeURIComponent(token)}` : WS_URL;
+      const wsUrl = `${getWsUrl()}?token=${encodeURIComponent(token)}`;
       ws = new WebSocket(wsUrl);
     } catch {
       scheduleReconnectRef.current();
@@ -236,9 +256,24 @@ export function useSentinelWS() {
           setEvents((prev) =>
             prev.map((e) => (e.event_id === upd.event_id ? { ...e, status: upd.status } : e))
           );
+          setStatsTick((t) => t + 1);
           return;
         }
-        setEvents((prev) => [data as SentinelEvent, ...prev].slice(0, MAX_EVENTS));
+        const incoming = ensureUiKey(data as SentinelEvent);
+        setEvents((prev) => {
+          if (incoming.event_id) {
+            const idx = prev.findIndex((e) => e.event_id === incoming.event_id);
+            if (idx >= 0) {
+              const copy = [...prev];
+              copy[idx] = { ...copy[idx], ...incoming };
+              return copy;
+            }
+          }
+          return [incoming, ...prev].slice(0, MAX_EVENTS);
+        });
+        if (incoming.event_id) {
+          setStatsTick((t) => t + 1);
+        }
       } catch {
         /* ignore malformed frames */
       }
@@ -277,7 +312,7 @@ export function useSentinelWS() {
   // ── Network interfaces fetch ─────────────────────────────────────────────
   const fetchInterfaces = useCallback(async () => {
     try {
-      const res = await authedFetch(`${API_BASE}/interfaces`);
+      const res = await authedFetch(`${getApiBase()}/interfaces`);
       if (res.ok) {
         const data = await res.json();
         setInterfaces(data.interfaces || []);
@@ -293,7 +328,7 @@ export function useSentinelWS() {
   // ── Suricata status check ─────────────────────────────────────────────────
   const checkSuricataStatus = useCallback(async () => {
     try {
-      const res = await authedFetch(`${API_BASE}/suricata/status`);
+      const res = await authedFetch(`${getApiBase()}/suricata/status`);
       if (res.ok) {
         const data = await res.json();
         const isRunning = data.status === "running";
@@ -308,7 +343,7 @@ export function useSentinelWS() {
   // ── Live Traffic Capture interfaces ───────────────────────────────────────
   const fetchLiveInterfaces = useCallback(async () => {
     try {
-      const res = await authedFetch(`${API_BASE}/live/interfaces`);
+      const res = await authedFetch(`${getApiBase()}/live/interfaces`);
       if (res.ok) {
         const data = await res.json();
         const ifaces: LiveInterface[] = data.interfaces || [];
@@ -331,7 +366,7 @@ export function useSentinelWS() {
   // ── Live Traffic Capture status check ─────────────────────────────────────
   const checkLiveCaptureStatus = useCallback(async () => {
     try {
-      const res = await authedFetch(`${API_BASE}/live/status`);
+      const res = await authedFetch(`${getApiBase()}/live/status`);
       if (res.ok) {
         const data: LiveCaptureStatus = await res.json();
         const isRunning = data.status === "running" || data.running === true;
@@ -347,23 +382,34 @@ export function useSentinelWS() {
 
   useEffect(() => {
     unmounted.current = false;
-    connect();
-    // Fetch research mode config
-    fetch(`${API_BASE}/config/mode`)
+    const token = getStoredToken();
+    const apiBase = getApiBase();
+
+    // Fetch research mode config (public)
+    fetch(`${apiBase}/config/mode`)
       .then((res) => res.json())
       .then((data) => {
         if (data.research_mode !== undefined) setResearchMode(data.research_mode);
       })
       .catch(() => { /* silent — default false */ });
 
+    if (!token) {
+      setWsStatus("failed");
+      return () => { unmounted.current = true; };
+    }
+
+    connect();
+
     // Fetch initial pending events from DB so live feed is immediately populated
-    authedFetch(`${API_BASE}/events/pending`)
-      .then((res) => res.json())
+    authedFetch(`${apiBase}/events/pending`)
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (Array.isArray(data.events) && data.events.length > 0) {
+        if (data && Array.isArray(data.events) && data.events.length > 0) {
           setEvents((prev) => {
             const existingIds = new Set(prev.map((e) => e.event_id).filter(Boolean));
-            const newPending = data.events.filter((e: SentinelEvent) => !existingIds.has(e.event_id));
+            const newPending = data.events
+              .filter((e: SentinelEvent) => !existingIds.has(e.event_id))
+              .map((e: SentinelEvent) => ensureUiKey(e));
             return [...prev, ...newPending].slice(0, MAX_EVENTS);
           });
         }
@@ -398,7 +444,7 @@ export function useSentinelWS() {
   const startReplay = useCallback(async () => {
     setAuthError(null);
     try {
-      const res = await authedFetch(`${API_BASE}/replay/start`, { method: "POST" });
+      const res = await authedFetch(`${getApiBase()}/replay/start`, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return; }
       const data = await res.json();
       if (data.status === "started" || data.status === "already_running") setReplaying(true);
@@ -411,7 +457,7 @@ export function useSentinelWS() {
   const stopReplay = useCallback(async () => {
     setAuthError(null);
     try {
-      const res = await authedFetch(`${API_BASE}/replay/stop`, { method: "POST" });
+      const res = await authedFetch(`${getApiBase()}/replay/stop`, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return; }
       const data = await res.json();
       if (data.status === "stopped" || data.status === "not_running") setReplaying(false);
@@ -424,10 +470,11 @@ export function useSentinelWS() {
   const approveEvent = useCallback(async (eventId: string) => {
     setAuthError(null);
     try {
-      const res = await authedFetch(`${API_BASE}/events/${eventId}/approve`, { method: "POST" });
+      const res = await authedFetch(`${getApiBase()}/events/${eventId}/approve`, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return false; }
       if (res.ok) {
         setEvents((prev) => prev.map((e) => (e.event_id === eventId ? { ...e, status: "approved" } : e)));
+        setStatsTick((t) => t + 1);
       }
       return res.ok;
     } catch (err) {
@@ -440,10 +487,11 @@ export function useSentinelWS() {
   const rejectEvent = useCallback(async (eventId: string) => {
     setAuthError(null);
     try {
-      const res = await authedFetch(`${API_BASE}/events/${eventId}/reject`, { method: "POST" });
+      const res = await authedFetch(`${getApiBase()}/events/${eventId}/reject`, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return false; }
       if (res.ok) {
         setEvents((prev) => prev.map((e) => (e.event_id === eventId ? { ...e, status: "rejected" } : e)));
+        setStatsTick((t) => t + 1);
       }
       return res.ok;
     } catch (err) {
@@ -456,10 +504,11 @@ export function useSentinelWS() {
   const investigateEvent = useCallback(async (eventId: string) => {
     setAuthError(null);
     try {
-      const res = await authedFetch(`${API_BASE}/events/${eventId}/investigate`, { method: "POST" });
+      const res = await authedFetch(`${getApiBase()}/events/${eventId}/investigate`, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return false; }
       if (res.ok) {
         setEvents((prev) => prev.map((e) => (e.event_id === eventId ? { ...e, status: "investigating" } : e)));
+        setStatsTick((t) => t + 1);
       }
       return res.ok;
     } catch (err) {
@@ -472,10 +521,11 @@ export function useSentinelWS() {
   const markFalsePositive = useCallback(async (eventId: string) => {
     setAuthError(null);
     try {
-      const res = await authedFetch(`${API_BASE}/events/${eventId}/false_positive`, { method: "POST" });
+      const res = await authedFetch(`${getApiBase()}/events/${eventId}/false_positive`, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return false; }
       if (res.ok) {
         setEvents((prev) => prev.map((e) => (e.event_id === eventId ? { ...e, status: "false_positive" } : e)));
+        setStatsTick((t) => t + 1);
       }
       return res.ok;
     } catch (err) {
@@ -491,7 +541,7 @@ export function useSentinelWS() {
   const startHoneypot = useCallback(async () => {
     setAuthError(null);
     try {
-      const res = await authedFetch(`${API_BASE}/honeypot/start`, { method: "POST" });
+      const res = await authedFetch(`${getApiBase()}/honeypot/start`, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return; }
       if (res.status === 403) {
         const data = await res.json();
@@ -509,7 +559,7 @@ export function useSentinelWS() {
   const stopHoneypot = useCallback(async () => {
     setAuthError(null);
     try {
-      const res = await authedFetch(`${API_BASE}/honeypot/stop`, { method: "POST" });
+      const res = await authedFetch(`${getApiBase()}/honeypot/stop`, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return; }
       if (res.status === 403) {
         const data = await res.json();
@@ -536,9 +586,10 @@ export function useSentinelWS() {
   const startSuricata = useCallback(async (selectedInterface?: string) => {
     setAuthError(null);
     try {
+      const apiBase = getApiBase();
       const url = selectedInterface
-        ? `${API_BASE}/suricata/start?interface=${encodeURIComponent(selectedInterface)}`
-        : `${API_BASE}/suricata/start`;
+        ? `${apiBase}/suricata/start?interface=${encodeURIComponent(selectedInterface)}`
+        : `${apiBase}/suricata/start`;
       const res = await authedFetch(url, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return; }
       if (res.status === 403) {
@@ -550,6 +601,9 @@ export function useSentinelWS() {
       if (data.status === "started" || data.status === "already_running") {
         setSuricataRunning(true);
         checkSuricataStatus();
+      } else if (data.status === "error") {
+        setSuricataRunning(false);
+        setAuthError(data.detail || "Failed to start Suricata");
       }
     } catch (err) {
       console.error("[SentinelWS] Start suricata error:", err);
@@ -560,7 +614,7 @@ export function useSentinelWS() {
   const stopSuricata = useCallback(async () => {
     setAuthError(null);
     try {
-      const res = await authedFetch(`${API_BASE}/suricata/stop`, { method: "POST" });
+      const res = await authedFetch(`${getApiBase()}/suricata/stop`, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return; }
       if (res.status === 403) {
         const data = await res.json();
@@ -599,7 +653,7 @@ export function useSentinelWS() {
       if (timeLimit > 0) params.set("time_limit", timeLimit.toString());
       const query = params.toString() ? `?${params.toString()}` : "";
 
-      const res = await authedFetch(`${API_BASE}/live/start${query}`, { method: "POST" });
+      const res = await authedFetch(`${getApiBase()}/live/start${query}`, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return false; }
       if (res.status === 403) {
         const data = await res.json().catch(() => ({}));
@@ -630,7 +684,7 @@ export function useSentinelWS() {
     setAuthError(null);
     setLiveCaptureLoading(true);
     try {
-      const res = await authedFetch(`${API_BASE}/live/stop`, { method: "POST" });
+      const res = await authedFetch(`${getApiBase()}/live/stop`, { method: "POST" });
       if (res.status === 401) { setAuthError("Session expired — please sign in again."); return false; }
       const data = await res.json();
       if (data.status === "stopped" || data.status === "not_running") {
@@ -648,8 +702,12 @@ export function useSentinelWS() {
     }
   }, [checkLiveCaptureStatus]);
 
+  const bumpStatsTick = useCallback(() => setStatsTick((t) => t + 1), []);
+
   return {
     events,
+    statsTick,
+    bumpStatsTick,
     connected,
     replaying,
     honeypotRunning,

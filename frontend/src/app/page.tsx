@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, Suspense } from "react";
+import { useEffect, useMemo, useRef, useState, Suspense } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { motion } from "framer-motion";
@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { SentinelLogo } from "@/components/ui/sentinel-logo";
+import { LivePipelineShowcase } from "@/components/ui/landing-showcase";
 
 // ─── Lazy-load 3D Globe ────────────────────────────────────────────────────────
 const GlobeScene = dynamic(
@@ -124,8 +125,53 @@ const stagger = {
 
 // ─── Stat Counter with count-up ───────────────────────────────────────────────
 function StatCounter({ stat, index }: { stat: StatItem; index: number }) {
+  const [count, setCount] = useState(0);
+  const [started, setStarted] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  // Numeric part for animation (e.g., "99.1" → 99.1, "< 2" → 2, "24/7" → 0 meaning no animate)
+  const numericTarget = useMemo(() => {
+    const num = parseFloat(stat.value.replace(/[^0-9.]/g, ""));
+    return isNaN(num) ? 0 : num;
+  }, [stat.value]);
+
+  const isAnimatable = numericTarget > 0 && !stat.value.includes("/");
+
+  useEffect(() => {
+    if (!ref.current || !isAnimatable) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => { if (entry.isIntersecting && !started) setStarted(true); },
+      { threshold: 0.3 }
+    );
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [started, isAnimatable]);
+
+  useEffect(() => {
+    if (!started || !isAnimatable) return;
+    const duration = 1200;
+    const steps = 40;
+    const stepTime = duration / steps;
+    let step = 0;
+    const timer = setInterval(() => {
+      step++;
+      const progress = Math.min(step / steps, 1);
+      const eased = 1 - Math.pow(1 - progress, 3); // ease-out cubic
+      setCount(numericTarget * eased);
+      if (step >= steps) clearInterval(timer);
+    }, stepTime);
+    return () => clearInterval(timer);
+  }, [started, numericTarget, isAnimatable]);
+
+  const displayValue = !isAnimatable || !started
+    ? stat.value
+    : stat.value.includes(".")
+      ? count.toFixed(1)
+      : stat.value.startsWith("<") ? `< ${Math.max(1, Math.round(count))}` : String(Math.round(count));
+
   return (
     <motion.div
+      ref={ref}
       variants={fadeUp}
       custom={index}
       initial="hidden"
@@ -134,8 +180,8 @@ function StatCounter({ stat, index }: { stat: StatItem; index: number }) {
       className="flex flex-col items-center gap-1 p-6"
     >
       <div className="flex items-baseline gap-1">
-        <span className="text-4xl md:text-5xl font-black tracking-tight text-foreground">
-          {stat.value}
+        <span className="text-4xl md:text-5xl font-black tracking-tight text-foreground tabular-nums">
+          {displayValue}
         </span>
         {stat.suffix && (
           <span className="text-lg font-semibold text-muted-foreground">
@@ -231,6 +277,7 @@ export default function HomePage() {
           scrolled ? "text-muted-foreground" : "text-gray-300"
         }`}>
           <a href="#features" onClick={scrollToSection("features")} className={`transition-colors cursor-pointer ${scrolled ? "hover:text-foreground" : "hover:text-white"}`}>Features</a>
+          <a href="#showcase" onClick={scrollToSection("showcase")} className={`transition-colors cursor-pointer ${scrolled ? "hover:text-foreground" : "hover:text-white"}`}>Live Preview</a>
           <a href="#pipeline" onClick={scrollToSection("pipeline")} className={`transition-colors cursor-pointer ${scrolled ? "hover:text-foreground" : "hover:text-white"}`}>Architecture</a>
           <a href="#stats" onClick={scrollToSection("stats")} className={`transition-colors cursor-pointer ${scrolled ? "hover:text-foreground" : "hover:text-white"}`}>Metrics</a>
         </div>
@@ -428,6 +475,9 @@ export default function HomePage() {
           </motion.div>
         </div>
       </section>
+
+      {/* ── Interactive SOC Triage Showcase & Visual Benchmarks ─────────── */}
+      <LivePipelineShowcase />
 
       {/* ── Architecture Pipeline with connectors ──────────────────────── */}
       <section id="pipeline" className="py-24 px-6 bg-white/30 dark:bg-white/5 backdrop-blur-sm border-y border-border/50">

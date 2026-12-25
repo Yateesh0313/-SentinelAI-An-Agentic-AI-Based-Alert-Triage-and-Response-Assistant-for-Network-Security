@@ -20,9 +20,11 @@ at startup, then exposes:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json as json_module
 import logging
 import os
+import platform
 import sys
 import time as time_module
 import traceback as tb_module
@@ -233,9 +235,16 @@ app = FastAPI(
 
 _FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
 
+_ALLOWED_ORIGINS = list(dict.fromkeys([
+    _FRONTEND_ORIGIN,
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[_FRONTEND_ORIGIN],
+    allow_origins=_ALLOWED_ORIGINS,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -277,7 +286,82 @@ async def _global_exception_handler(request: Request, exc: Exception):
 # ---------------------------------------------------------------------------
 
 import database as db
-from enrichment import enrich_ip
+from enrichment import enrich_ip, enrich_ips_batch
+
+
+async def _enrich_event_safe(
+    raw_event: dict[str, Any],
+    *,
+    real_ip: str | None = None,
+) -> dict[str, Any]:
+    """Run IP enrichment safely, falling back to a structured placeholder if lookup fails."""
+    clean_ip = (
+        str(real_ip).strip()
+        if real_ip and str(real_ip).strip().lower() not in ("", "unknown", "none", "nan")
+        else None
+    )
+    try:
+        return await enrich_ip(raw_event, real_ip=clean_ip)
+    except Exception as exc:
+        logger.warning("Enrichment fallback (%s): %s", clean_ip or "simulated", exc)
+        fallback_ip = clean_ip or generate_simulated_ip(raw_event)
+        return {
+            "ip": fallback_ip,
+            "ip_type": "real" if clean_ip else "simulated",
+            "reputation": {
+                "ip": fallback_ip,
+                "abuse_confidence_score": None,
+                "total_reports": None,
+                "country_code": None,
+                "isp": None,
+                "source": "unavailable",
+            },
+            "geolocation": {
+                "ip": fallback_ip,
+                "country": None,
+                "country_code": None,
+                "city": None,
+                "region": None,
+                "lat": None,
+                "lon": None,
+                "isp": None,
+                "source": "unavailable",
+            },
+        }
+
+
+def _build_batch_ip_enrichment(
+    ip: str,
+    ip_type: str,
+    geo_map: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Assemble an IPEnrichment payload from pre-warmed batch GeoIP results."""
+    geo = geo_map.get(ip) or {
+        "ip": ip,
+        "country": None,
+        "country_code": None,
+        "city": None,
+        "region": None,
+        "lat": None,
+        "lon": None,
+        "isp": None,
+        "source": "unavailable",
+    }
+    is_local = geo.get("source") == "local-subnet"
+    rep: dict[str, Any] = {
+        "ip": ip,
+        "abuse_confidence_score": 0 if is_local else None,
+        "total_reports": 0,
+        "country_code": None,
+        "isp": "Local / Private Network" if is_local else geo.get("isp"),
+        "source": "local-subnet" if is_local else "unavailable",
+    }
+    return {
+        "ip": ip,
+        "ip_type": ip_type,
+        "reputation": rep,
+        "geolocation": geo,
+    }
 from matcher import match_signatures
 from listener import HoneypotListener
 from suricata_ingest import SuricataIngestor
@@ -597,12 +681,9 @@ async def triage(
                 result["agent_latency_seconds"] = round(agent_time, 2)
 
                 # Step 3: IP enrichment (simulated IP for NSL-KDD data)
-                try:
-                    enrichment_data = await enrich_ip(raw)
-                    result["ip_enrichment"] = enrichment_data
-                except Exception as enrich_exc:
-                    print(f"  [triage] Enrichment error: {enrich_exc}")
-                    result["ip_enrichment"] = None
+                enrichment_data = await _enrich_event_safe(raw)
+                result["ip_enrichment"] = enrichment_data
+                result["source_ip"] = enrichment_data["ip"]
 
                 # Step 4: Formula-based risk score (Phase 17)
                 risk = calculate_risk_score({
@@ -639,7 +720,9 @@ async def triage(
                     result["recommended_action"] = "flag_for_review"
 
                 result["attack_techniques"] = []
-                result["ip_enrichment"] = None
+                enrichment_data = await _enrich_event_safe(raw)
+                result["ip_enrichment"] = enrichment_data
+                result["source_ip"] = enrichment_data["ip"]
                 result["agent_latency_seconds"] = 0
                 # Compute risk score from available signals
                 risk = calculate_risk_score({
@@ -655,14 +738,31 @@ async def triage(
                 result["status"] = "pending_review"
                 print(f"  [triage] Agent pipeline fallback used ({exc}) -> {result['severity']} [{event_id}]")
 
+            # Broadcast flagged /triage events to connected dashboard WebSockets
+            try:
+                ws_msg = {
+                    **result,
+                    "event_index": 0,
+                    "prediction": label,
+                    "confidence": confidence,
+                    "source": result.get("source", "api"),
+                    "ml_flagged": ml_flagged,
+                    "sig_flagged": sig_flagged,
+                }
+                await _broadcast(ws_msg)
+            except Exception as b_exc:
+                logger.warning("Broadcast error in /triage: %s", b_exc)
+
         else:
-            # Neither method flagged -- skip agent pipeline
+            # Neither method flagged -- skip agent pipeline, still attach IP & GeoIP
+            enrichment_data = await _enrich_event_safe(raw)
             result["triage"] = None
             result["severity"] = None
             result["severity_justification"] = None
             result["recommended_action"] = None
             result["attack_techniques"] = None
-            result["ip_enrichment"] = None
+            result["ip_enrichment"] = enrichment_data
+            result["source_ip"] = enrichment_data["ip"]
             result["agent_latency_seconds"] = 0
             result["event_id"] = None
             result["status"] = None
@@ -801,12 +901,9 @@ async def _replay_loop() -> None:
                 message["agent_latency_seconds"] = round(agent_time, 2)
 
                 # IP enrichment (simulated IP for NSL-KDD replay)
-                try:
-                    enrichment_data = await enrich_ip(payload)
-                    message["ip_enrichment"] = enrichment_data
-                except Exception as enrich_exc:
-                    print(f"  [replay] #{idx} Enrichment error: {enrich_exc}")
-                    message["ip_enrichment"] = None
+                enrichment_data = await _enrich_event_safe(payload)
+                message["ip_enrichment"] = enrichment_data
+                message["source_ip"] = enrichment_data["ip"]
 
                 # Phase 17: formula-based risk score
                 risk = calculate_risk_score(message)
@@ -839,7 +936,9 @@ async def _replay_loop() -> None:
                     message["recommended_action"] = "flag_for_review"
 
                 message["attack_techniques"] = []
-                message["ip_enrichment"] = None
+                enrichment_data = await _enrich_event_safe(payload)
+                message["ip_enrichment"] = enrichment_data
+                message["source_ip"] = enrichment_data["ip"]
                 message["agent_latency_seconds"] = 0
                 risk = calculate_risk_score(message)
                 message["risk_score"]          = risk["risk_score"]
@@ -852,6 +951,9 @@ async def _replay_loop() -> None:
         else:
             message["event_id"] = None
             message["status"] = None
+            enrichment_data = await _enrich_event_safe(payload)
+            message["ip_enrichment"] = enrichment_data
+            message["source_ip"] = enrichment_data["ip"]
             try:
                 from pipeline import heuristic_triage
                 fb = heuristic_triage(payload)
@@ -878,14 +980,14 @@ async def _replay_loop() -> None:
 async def websocket_endpoint(websocket: WebSocket) -> None:
     """WebSocket endpoint for live event streaming.
 
-    Accepts optional JWT token as query parameter: ws://host/ws?token=<jwt>
+    Requires JWT token as query parameter: ws://host/ws?token=<jwt>
     """
     token = websocket.query_params.get("token")
-    if token:
-        try:
-            validate_ws_token(token)
-        except Exception:
-            pass
+    try:
+        validate_ws_token(token)
+    except Exception:
+        await websocket.close(code=4001, reason="Authentication required")
+        return
     await websocket.accept()
     _ws_clients.append(websocket)
     print(f"  [ws] Client connected. Total: {len(_ws_clients)}")
@@ -993,16 +1095,11 @@ async def _honeypot_on_connection(event: dict) -> None:
 
         t0 = time_module.perf_counter()
         hp_context = {
-            "suricata_meta": {
-                "signature": f"Honeypot probe on port {hp_meta.get('dst_port', 0)}",
-                "category": "Honeypot Probe",
-                "severity": 2,
-                "severity_label": "High",
-            },
+            "honeypot_meta": message["honeypot_meta"],
             "network_meta": {
                 "src_ip": hp_meta.get("src_ip", "unknown"),
                 "src_port": hp_meta.get("src_port", 0),
-                "dst_ip": "127.0.0.1",
+                "dst_ip": "host",
                 "dst_port": hp_meta.get("dst_port", 0),
                 "proto": "TCP",
             },
@@ -1022,12 +1119,9 @@ async def _honeypot_on_connection(event: dict) -> None:
         message["agent_latency_seconds"] = round(agent_time, 2)
 
         # IP enrichment (use real source IP from honeypot connection)
-        try:
-            enrichment_data = await enrich_ip(raw, real_ip=hp_meta.get("src_ip"))
-            message["ip_enrichment"] = enrichment_data
-        except Exception as enrich_exc:
-            print(f"  [honeypot] Enrichment error: {enrich_exc}")
-            message["ip_enrichment"] = None
+        enrichment_data = await _enrich_event_safe(raw, real_ip=hp_meta.get("src_ip"))
+        message["ip_enrichment"] = enrichment_data
+        message["source_ip"] = enrichment_data["ip"]
 
         # Phase 17: formula-based risk score (honeypot source gets max bump)
         risk = calculate_risk_score(message)
@@ -1099,7 +1193,9 @@ async def _honeypot_on_connection(event: dict) -> None:
             message["recommended_action"] = "block_ip"
 
         message["attack_techniques"] = []
-        message["ip_enrichment"] = None
+        enrichment_data = await _enrich_event_safe(raw, real_ip=hp_meta.get("src_ip"))
+        message["ip_enrichment"] = enrichment_data
+        message["source_ip"] = enrichment_data["ip"]
         message["agent_latency_seconds"] = 0
         risk = calculate_risk_score(message)
         message["risk_score"]          = risk["risk_score"]
@@ -1138,9 +1234,14 @@ async def _honeypot_on_connection(event: dict) -> None:
 @app.post("/honeypot/start")
 async def honeypot_start(
     port: int = 8899,
+    host: str = "0.0.0.0",
     current_user: dict = Depends(require_role("analyst")),
 ) -> dict:
-    """Start the honeypot listener on localhost (RESEARCH_MODE only)."""
+    """Start the honeypot listener (RESEARCH_MODE only).
+
+    Binds to 0.0.0.0 by default so other devices / IPs on the LAN can probe
+    this honeypot port; pass ?host=127.0.0.1 to restrict to localhost only.
+    """
     _require_research_mode()
     global _honeypot
 
@@ -1148,18 +1249,19 @@ async def honeypot_start(
         if _honeypot and _honeypot.running:
             return {
                 "status": "already_running",
+                "host": _honeypot.host,
                 "port": _honeypot.port,
                 "connections": _honeypot.connection_count,
             }
 
         _honeypot = HoneypotListener(
-            host="127.0.0.1",
+            host=host,
             port=port,
             on_connection=_honeypot_on_connection,
         )
 
         await _honeypot.start()
-        return {"status": "started", "host": "127.0.0.1", "port": port}
+        return {"status": "started", "host": host, "port": port}
     except HTTPException:
         raise
     except OSError as exc:
@@ -1196,7 +1298,7 @@ async def honeypot_stop(
 
 @app.get("/honeypot/status")
 async def honeypot_status(
-    current_user: dict | None = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
 ) -> dict:
     """Check the honeypot listener status."""
     try:
@@ -1269,12 +1371,9 @@ async def _suricata_on_alert(event: dict) -> None:
         message["agent_latency_seconds"] = round(agent_time, 2)
 
         # IP enrichment (use real source IP from Suricata alert)
-        try:
-            enrichment_data = await enrich_ip(raw, real_ip=network_meta.get("src_ip"))
-            message["ip_enrichment"] = enrichment_data
-        except Exception as enrich_exc:
-            print(f"  [suricata] Enrichment error: {enrich_exc}")
-            message["ip_enrichment"] = None
+        enrichment_data = await _enrich_event_safe(raw, real_ip=network_meta.get("src_ip"))
+        message["ip_enrichment"] = enrichment_data
+        message["source_ip"] = enrichment_data["ip"]
 
         # Formula-based risk score
         risk = calculate_risk_score(message)
@@ -1313,7 +1412,9 @@ async def _suricata_on_alert(event: dict) -> None:
             message["recommended_action"] = "flag_for_review"
 
         message["attack_techniques"] = []
-        message["ip_enrichment"] = None
+        enrichment_data = await _enrich_event_safe(raw, real_ip=network_meta.get("src_ip"))
+        message["ip_enrichment"] = enrichment_data
+        message["source_ip"] = enrichment_data["ip"]
         message["agent_latency_seconds"] = 0
         risk = calculate_risk_score(message)
         message["risk_score"]          = risk["risk_score"]
@@ -1329,7 +1430,7 @@ async def _suricata_on_alert(event: dict) -> None:
 
 @app.get("/interfaces")
 async def get_network_interfaces(
-    current_user: dict | None = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
 ) -> dict:
     """List available network interfaces for live packet capture (excluding Bluetooth)."""
     try:
@@ -1345,12 +1446,61 @@ async def get_network_interfaces(
         raise HTTPException(status_code=500, detail="Failed to detect network interfaces.")
 
 
+def _resolve_suricata_target(interface: str | None) -> str:
+    """Resolve an IP, NPF device, or adapter name to a valid Suricata capture target."""
+    target = (interface or "").strip()
+    is_win = platform.system().lower() == "windows"
+
+    if target.startswith(r"\Device\NPF_"):
+        return target
+    if target:
+        try:
+            ipaddress.ip_address(target)
+            if target != "127.0.0.1":
+                return target
+            target = ""
+        except ValueError:
+            pass
+
+    ifaces = detect_interfaces()
+    matched = None
+    if target:
+        for item in ifaces:
+            if item.get("name", "").lower() == target.lower():
+                matched = item
+                break
+        if matched is None:
+            for item in ifaces:
+                if target.lower() in item.get("name", "").lower():
+                    matched = item
+                    break
+    if matched is None:
+        matched = get_default_interface()
+
+    if is_win:
+        if matched and matched.get("ip"):
+            return str(matched["ip"])
+        if target:
+            try:
+                from network_monitor import resolve_interface
+                npf = resolve_interface(target)
+                if npf:
+                    return npf
+            except Exception:
+                pass
+        return "127.0.0.1"
+
+    if matched and matched.get("name"):
+        return str(matched["name"])
+    return target or "127.0.0.1"
+
+
 @app.post("/suricata/start")
 async def suricata_start(
     interface: str | None = None,
     current_user: dict = Depends(require_role("analyst")),
 ) -> dict:
-    """Start Suricata IDS on a local interface (RESEARCH_MODE only)."""
+    """Start Suricata IDS on a local interface or IPv4 address (RESEARCH_MODE only)."""
     _require_research_mode()
     global _suricata
 
@@ -1363,14 +1513,7 @@ async def suricata_start(
                 "events_per_minute": _suricata.events_per_minute,
             }
 
-        # Resolve interface: if not supplied or 127.0.0.1, auto-detect default interface
-        target_iface = (interface or "").strip()
-        if not target_iface or target_iface == "127.0.0.1":
-            default_info = get_default_interface()
-            if default_info and default_info.get("name"):
-                target_iface = default_info["name"]
-            elif not target_iface:
-                target_iface = "127.0.0.1"
+        target_iface = _resolve_suricata_target(interface)
 
         _suricata = SuricataIngestor(
             interface=target_iface,
@@ -1413,7 +1556,7 @@ async def suricata_stop(
 
 @app.get("/suricata/status")
 async def suricata_status(
-    current_user: dict | None = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
 ) -> dict:
     """Check the Suricata IDS engine status."""
     try:
@@ -1515,7 +1658,8 @@ async def _live_capture_on_event(event: dict) -> None:
             from pipeline import run_pipeline  # noqa: F811
 
             t0 = time_module.perf_counter()
-            agent_result = await asyncio.to_thread(run_pipeline, raw)
+            live_ctx = {"network_meta": message["network_meta"]}
+            agent_result = await asyncio.to_thread(run_pipeline, raw, live_ctx)
             agent_time = time_module.perf_counter() - t0
 
             message["triage"] = agent_result.get("triage", "")
@@ -1530,12 +1674,9 @@ async def _live_capture_on_event(event: dict) -> None:
             message["agent_latency_seconds"] = round(agent_time, 2)
 
             # IP enrichment (real IPs from live capture)
-            try:
-                enrichment_data = await enrich_ip(raw, real_ip=meta.get("src_ip"))
-                message["ip_enrichment"] = enrichment_data
-            except Exception as enrich_exc:
-                print(f"  [live-capture] Enrichment error: {enrich_exc}")
-                message["ip_enrichment"] = None
+            enrichment_data = await _enrich_event_safe(raw, real_ip=meta.get("src_ip"))
+            message["ip_enrichment"] = enrichment_data
+            message["source_ip"] = enrichment_data["ip"]
 
             # Risk score
             risk = calculate_risk_score(message)
@@ -1560,19 +1701,22 @@ async def _live_capture_on_event(event: dict) -> None:
         except Exception as exc:
             try:
                 from pipeline import heuristic_triage
-                fb = heuristic_triage(raw)
+                fb = heuristic_triage(raw, context={"network_meta": message["network_meta"]})
                 message["triage"] = fb["triage"]
                 message["severity"] = fb["severity"]
                 message["severity_justification"] = fb["severity_justification"]
                 message["recommended_action"] = fb["recommended_action"]
+                message["attack_techniques"] = fb.get("attack_techniques", [])
             except Exception:
                 message["triage"] = "Live traffic anomaly detected requiring analyst review."
                 message["severity"] = "Medium"
                 message["severity_justification"] = f"Fallback triage (Agent error: {exc})"
                 message["recommended_action"] = "flag_for_review"
+                message["attack_techniques"] = []
 
-            message["attack_techniques"] = []
-            message["ip_enrichment"] = None
+            enrichment_data = await _enrich_event_safe(raw, real_ip=meta.get("src_ip"))
+            message["ip_enrichment"] = enrichment_data
+            message["source_ip"] = enrichment_data["ip"]
             message["agent_latency_seconds"] = 0
             risk = calculate_risk_score(message)
             message["risk_score"]          = risk["risk_score"]
@@ -1585,13 +1729,16 @@ async def _live_capture_on_event(event: dict) -> None:
     else:
         message["event_id"] = None
         message["status"] = None
+        enrichment_data = await _enrich_event_safe(raw, real_ip=meta.get("src_ip"))
+        message["ip_enrichment"] = enrichment_data
+        message["source_ip"] = enrichment_data["ip"]
 
     await _broadcast(message)
 
 
 @app.get("/live/interfaces")
 async def live_get_interfaces(
-    current_user: dict | None = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
 ) -> dict:
     """List available network interfaces for live traffic capture."""
     try:
@@ -1676,7 +1823,7 @@ async def live_stop(
 
 @app.get("/live/status")
 async def live_status(
-    current_user: dict | None = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
 ) -> dict:
     """Check live network traffic capture status."""
     try:
@@ -1762,7 +1909,7 @@ async def download_csv_alias(
     current_user: dict = Depends(require_role("admin")),
 ) -> FileResponse:
     """Convenience alias for downloading CSV by query parameter."""
-    return await export_csv(source=source)
+    return await export_csv(source=source, regenerate=True, current_user=current_user)
 
 
 @app.get("/logs/csv/list")
@@ -1785,7 +1932,7 @@ async def list_csvs(
 
 @app.get("/events/pending")
 async def events_pending(
-    current_user: dict | None = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
 ) -> dict:
     """List all events still awaiting human review."""
     try:
@@ -1800,7 +1947,7 @@ async def events_pending(
 @app.get("/events/history")
 async def events_history(
     limit: int = 50,
-    current_user: dict | None = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
 ) -> dict:
     """Return resolved events (approved/rejected), most recent first."""
     try:
@@ -1819,7 +1966,7 @@ async def events_filter(
     risk_classification: str | None = None,
     source: str | None = None,
     limit: int = 100,
-    current_user: dict | None = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
 ) -> dict:
     """Filter stored events by status, LLM severity, risk classification, or source."""
     try:
@@ -2042,12 +2189,11 @@ async def event_false_positive(
 
 @app.get("/stats/overview")
 async def stats_overview(
-    current_user: dict | None = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
 ) -> dict:
     """Return aggregated event counts by severity, status, and detection source.
 
-    Powers the dashboard summary panel. No auth required — read-only aggregate
-    counts contain no sensitive event content.
+    Powers the dashboard summary panel.
     """
     try:
         return await db.get_stats_overview()
@@ -2135,6 +2281,18 @@ async def dataset_upload(
         model_label = "Random Forest" if model_type.lower() in ("rf", "random_forest") else "XGBoost"
 
     display_df = getattr(mapped_result, "display_df", None)
+    pre_row_ips: dict[Any, tuple[str, str]] = {}
+    for idx_pre, row_pre in mapped_result.df_mapped.iterrows():
+        row_pre_dict = row_pre.to_dict()
+        d_row = display_df.iloc[idx_pre].to_dict() if display_df is not None else {}
+        raw_src = d_row.get("srcip")
+        raw_src_str = str(raw_src).strip() if (raw_src and pd.notna(raw_src)) else ""
+        if raw_src_str and raw_src_str.lower() not in ("unknown", "none", "nan"):
+            pre_row_ips[idx_pre] = (raw_src_str, "real")
+        else:
+            pre_row_ips[idx_pre] = (generate_simulated_ip(row_pre_dict), "simulated")
+
+    geo_map = await enrich_ips_batch([ip for ip, _ in pre_row_ips.values()])
 
     for idx, row in mapped_result.df_mapped.iterrows():
         row_dict = row.to_dict()
@@ -2176,10 +2334,13 @@ async def dataset_upload(
         else:
             normal_count += 1
 
+        row_ip, row_ip_type = pre_row_ips.get(idx) or (
+            generate_simulated_ip(row_dict), "simulated"
+        )
         message: dict[str, Any] = {
             "event_index": idx,
             "raw_event": row_dict,
-            "source_ip": str(srcip) if (srcip and pd.notna(srcip)) else None,
+            "source_ip": row_ip,
             "destination_ip": str(dstip) if (dstip and pd.notna(dstip)) else None,
             "source_port": sport if (sport and pd.notna(sport)) else None,
             "destination_port": dsport if (dsport and pd.notna(dsport)) else None,
@@ -2192,21 +2353,12 @@ async def dataset_upload(
             "signature_matches": sig_matches,
             "ml_flagged": ml_flagged,
             "sig_flagged": sig_flagged,
+            "ip_enrichment": _build_batch_ip_enrichment(row_ip, row_ip_type, geo_map),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
         if should_triage:
             triaged_count += 1
-            real_ip_arg = str(srcip).strip() if (srcip and pd.notna(srcip)) else None
-            ip_val = real_ip_arg or generate_simulated_ip(row_dict)
-            if not message["source_ip"]:
-                message["source_ip"] = ip_val
-            message["ip_enrichment"] = {
-                "ip": message["source_ip"],
-                "ip_type": "real" if real_ip_arg else "simulated",
-                "reputation": {"score": 0, "verdict": "batch_ingested", "source": "local_ingest"},
-                "geolocation": {"country": "Unknown", "city": "Unknown", "source": "local_ingest"},
-            }
 
             triage_ctx = row_dict.copy()
             if attack_cat and attack_cat != "Normal":
@@ -2214,7 +2366,7 @@ async def dataset_upload(
             if message.get("source_ip"):
                 triage_ctx["source_ip"] = message["source_ip"]
 
-            # Fast deterministic heuristic triage for batch dataset ingestion
+            # Fast deterministic heuristic triage + ATT&CK mapping for batch upload
             try:
                 from pipeline import heuristic_triage
                 fb = heuristic_triage(triage_ctx)
@@ -2222,14 +2374,14 @@ async def dataset_upload(
                 message["severity"] = fb.get("severity", "Medium")
                 message["severity_justification"] = fb.get("severity_justification", "")
                 message["recommended_action"] = fb.get("recommended_action", "flag_for_review")
+                message["attack_techniques"] = fb.get("attack_techniques", [])
             except Exception as exc:
                 msg_cat = f" {attack_cat}" if (attack_cat and attack_cat != "Normal") else ""
                 message["triage"] = f"Anomalous{msg_cat} network activity detected from uploaded dataset."
                 message["severity"] = "High" if attack_cat in ("Exploits", "Backdoors", "DoS", "Shellcode") else "Medium"
                 message["severity_justification"] = f"Heuristic alert for{msg_cat} network activity ({exc})"
                 message["recommended_action"] = "isolate_host" if attack_cat in ("Backdoors", "Exploits") else "flag_for_review"
-
-            message["attack_techniques"] = []
+                message["attack_techniques"] = []
             message["agent_latency_seconds"] = 0.0
             risk = calculate_risk_score(message)
             message["risk_score"] = risk["risk_score"]
@@ -2294,15 +2446,247 @@ async def get_dataset_sample(template_name: str) -> Response:
 
 
 # ---------------------------------------------------------------------------
+# External Device / IP Alert Ingestion & Host Discovery
+# ---------------------------------------------------------------------------
+
+_ATTACK_PRESETS: dict[str, dict[str, Any]] = {
+    "port_scan": {
+        "duration": 0, "protocol_type": "tcp", "service": "private", "flag": "REJ",
+        "src_bytes": 0, "dst_bytes": 0, "count": 135, "srv_count": 3,
+        "serror_rate": 0.0, "srv_serror_rate": 0.0, "rerror_rate": 1.0, "srv_rerror_rate": 1.0,
+        "same_srv_rate": 0.02, "diff_srv_rate": 0.92, "srv_diff_host_rate": 0.0,
+        "dst_host_count": 255, "dst_host_srv_count": 4,
+        "dst_host_same_srv_rate": 0.02, "dst_host_diff_srv_rate": 0.85,
+        "dst_host_rerror_rate": 1.0, "dst_host_srv_rerror_rate": 1.0,
+    },
+    "syn_flood": {
+        "duration": 0, "protocol_type": "tcp", "service": "http", "flag": "S0",
+        "src_bytes": 0, "dst_bytes": 0, "count": 480, "srv_count": 480,
+        "serror_rate": 1.0, "srv_serror_rate": 1.0, "rerror_rate": 0.0, "srv_rerror_rate": 0.0,
+        "same_srv_rate": 1.0, "diff_srv_rate": 0.0,
+        "dst_host_count": 255, "dst_host_srv_count": 255,
+        "dst_host_same_srv_rate": 1.0, "dst_host_serror_rate": 1.0, "dst_host_srv_serror_rate": 1.0,
+    },
+    "brute_force": {
+        "duration": 0, "protocol_type": "tcp", "service": "ssh", "flag": "REJ",
+        "src_bytes": 0, "dst_bytes": 0, "num_failed_logins": 14, "logged_in": 0,
+        "count": 180, "srv_count": 18, "rerror_rate": 1.0, "srv_rerror_rate": 1.0,
+        "same_srv_rate": 0.10, "diff_srv_rate": 0.85,
+        "dst_host_count": 255, "dst_host_srv_count": 18,
+        "dst_host_same_srv_rate": 0.07, "dst_host_diff_srv_rate": 0.85,
+        "dst_host_rerror_rate": 1.0, "dst_host_srv_rerror_rate": 1.0,
+    },
+    "exfiltration": {
+        "duration": 45, "protocol_type": "tcp", "service": "ftp_data", "flag": "SF",
+        "src_bytes": 185000, "dst_bytes": 120, "logged_in": 1, "hot": 3,
+        "count": 4, "srv_count": 4, "same_srv_rate": 1.0,
+        "dst_host_count": 12, "dst_host_srv_count": 10, "dst_host_same_srv_rate": 0.9,
+    },
+    "privilege_escalation": {
+        "duration": 18, "protocol_type": "tcp", "service": "telnet", "flag": "S0",
+        "src_bytes": 4200, "dst_bytes": 0, "logged_in": 1, "root_shell": 1,
+        "su_attempted": 1, "num_root": 6, "num_compromised": 3, "num_shells": 2,
+        "count": 120, "srv_count": 5, "serror_rate": 1.0, "srv_serror_rate": 1.0,
+        "same_srv_rate": 0.04, "diff_srv_rate": 0.96,
+        "dst_host_count": 255, "dst_host_srv_count": 5,
+        "dst_host_same_srv_rate": 0.02, "dst_host_serror_rate": 1.0, "dst_host_srv_serror_rate": 1.0,
+    },
+    "c2_beacon": {
+        "duration": 805, "protocol_type": "tcp", "service": "http", "flag": "RSTR",
+        "src_bytes": 76944, "dst_bytes": 1, "logged_in": 1,
+        "count": 280, "srv_count": 12, "rerror_rate": 1.0, "srv_rerror_rate": 1.0,
+        "same_srv_rate": 0.92, "dst_host_count": 255, "dst_host_srv_count": 238,
+        "dst_host_same_srv_rate": 0.95, "dst_host_rerror_rate": 1.0, "dst_host_srv_rerror_rate": 1.0,
+    },
+}
+
+
+class ExternalAlertIngest(BaseModel):
+    """Payload accepted by POST /alerts/ingest from external devices, scripts, or SIEMs."""
+    src_ip: str | None = None
+    dst_ip: str | None = None
+    src_port: int = 54321
+    dst_port: int = 80
+    proto: str = "tcp"
+    service: str | None = None
+    attack_type: str = "port_scan"
+    signature: str | None = None
+    description: str | None = None
+    use_llm: bool = True
+    raw_event: dict[str, Any] | None = None
+
+
+@app.get("/network/host-info")
+async def network_host_info(
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    """Return this host's active LAN IPv4 addresses and listening ports so external devices can connect."""
+    import socket
+    lan_ips: list[dict[str, str]] = []
+    try:
+        for iface in _get_live_interfaces():
+            if iface.get("is_up") and iface.get("ip"):
+                lan_ips.append({
+                    "name": iface.get("name", "interface"),
+                    "ip": str(iface["ip"]),
+                    "type": str(iface.get("type", "unknown")),
+                })
+    except Exception:
+        pass
+
+    if not lan_ips:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            if ip and not ip.startswith("127."):
+                lan_ips.append({"name": "primary", "ip": ip, "type": "network"})
+        except Exception:
+            pass
+
+    return {
+        "hostname": socket.gethostname(),
+        "lan_ips": lan_ips,
+        "primary_ip": lan_ips[0]["ip"] if lan_ips else "127.0.0.1",
+        "backend_port": 8000,
+        "honeypot_port": _honeypot.port if (_honeypot and _honeypot.running) else 8899,
+        "honeypot_host": _honeypot.host if (_honeypot and _honeypot.running) else "0.0.0.0",
+        "research_mode": RESEARCH_MODE,
+    }
+
+
+@app.post("/alerts/ingest")
+async def ingest_external_alert(
+    req: ExternalAlertIngest,
+    request: Request,
+    current_user: dict = Depends(require_role("analyst")),
+) -> dict:
+    """Ingest a threat/attack/alert from any external device, script, or IP address.
+
+    Runs ML detection, YARA signatures, LangGraph AI triage (or heuristic fallback),
+    real GeoIP + AbuseIPDB lookup for src_ip, deterministic Risk Score, persists to
+    MongoDB, and broadcasts live over WebSocket to the SOC dashboard.
+    """
+    if _model is None:
+        raise HTTPException(status_code=503, detail="Detection models not loaded.")
+
+    preset_key = (req.attack_type or "port_scan").lower().strip()
+    preset = _ATTACK_PRESETS.get(preset_key, _ATTACK_PRESETS["port_scan"])
+
+    # Fill 41 NSL-KDD features cleanly
+    raw: dict[str, Any] = {col: ("other" if col in CATEGORICAL_COLS else 0) for col in FEATURE_COLS}
+    raw.update(preset)
+    if req.raw_event:
+        for col in FEATURE_COLS:
+            if col in req.raw_event:
+                raw[col] = req.raw_event[col]
+    if req.proto:
+        raw["protocol_type"] = req.proto.lower()
+    if req.service:
+        raw["service"] = req.service.lower()
+
+    # Determine real remote source IP (caller payload or HTTP client IP)
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    src_ip = (req.src_ip or client_ip).strip()
+    dst_ip = (req.dst_ip or "host").strip()
+
+    # ML + YARA detection
+    net_payload = {
+        col: (str(raw[col]) if col in CATEGORICAL_COLS else float(raw[col]))
+        for col in FEATURE_COLS
+    }
+    label, confidence = run_inference(NetworkEvent(**net_payload))
+    sig_matches = match_signatures(net_payload)
+    ml_flagged = label == "anomaly"
+    sig_flagged = len(sig_matches) > 0
+
+    network_meta = {
+        "src_ip": src_ip,
+        "src_port": req.src_port,
+        "dst_ip": dst_ip,
+        "dst_port": req.dst_port,
+        "proto": str(raw.get("protocol_type", "tcp")).upper(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+    sig_title = req.signature or f"External Alert ({preset_key.replace('_', ' ').title()})"
+    ctx: dict[str, Any] = {"network_meta": network_meta}
+    if req.signature or req.description:
+        ctx["suricata_meta"] = {
+            "signature": sig_title,
+            "category": req.description or f"External Threat Ingest: {preset_key}",
+            "severity": 2,
+            "severity_label": "High",
+        }
+
+    # Always triage external alert submissions (either LLM or fast deterministic fallback)
+    agent_time = 0.0
+    triage_ctx = ctx if "suricata_meta" in ctx else None
+    try:
+        if not req.use_llm:
+            raise RuntimeError("LLM skipped by caller flag")
+        from pipeline import run_pipeline
+        t0 = time_module.perf_counter()
+        agent_res = await asyncio.to_thread(run_pipeline, net_payload, ctx)
+        agent_time = round(time_module.perf_counter() - t0, 2)
+    except Exception:
+        from pipeline import heuristic_triage
+        agent_res = heuristic_triage(net_payload, context=triage_ctx)
+        if req.description:
+            agent_res["triage"] = f"{req.description} — {agent_res.get('triage', '')}".strip()
+
+    # Real IP Enrichment (geolocation + AbuseIPDB) for the external IP
+    enrichment_data = await _enrich_event_safe(net_payload, real_ip=src_ip)
+
+    is_flagged_attack = ml_flagged or sig_flagged or preset_key in _ATTACK_PRESETS
+    message: dict[str, Any] = {
+        "event_index": int(time_module.time()) % 100000,
+        "raw_event": net_payload,
+        "prediction": "anomaly" if is_flagged_attack else label,
+        "confidence": confidence if ml_flagged else max(confidence, 0.92),
+        "source": "external_api",
+        "source_ip": src_ip,
+        "destination_ip": dst_ip,
+        "source_port": req.src_port,
+        "destination_port": req.dst_port,
+        "network_meta": network_meta,
+        "signature_matches": sig_matches,
+        "ml_flagged": ml_flagged,
+        "sig_flagged": sig_flagged,
+        "triage": agent_res.get("triage", ""),
+        "severity": agent_res.get("severity", "High"),
+        "severity_justification": agent_res.get("severity_justification", ""),
+        "recommended_action": agent_res.get("recommended_action", "block_ip"),
+        "attack_techniques": agent_res.get("attack_techniques", []),
+        "ip_enrichment": enrichment_data,
+        "agent_latency_seconds": agent_time,
+    }
+
+    risk = calculate_risk_score(message)
+    message["risk_score"] = risk["risk_score"]
+    message["risk_classification"] = risk["risk_classification"]
+    message["risk_signals"] = risk["risk_signals"]
+
+    event_id = await _store_event(message.copy())
+    message["event_id"] = event_id
+    message["status"] = "pending_review"
+
+    print(
+        f"  [external-ingest] {src_ip} -> {dst_ip}:{req.dst_port} ({preset_key}) "
+        f"severity={message['severity']} risk={risk['risk_score']} [{event_id}]"
+    )
+    await _broadcast(message)
+    return message
+
+
+# ---------------------------------------------------------------------------
 # Authentication routes (Phase 16)
 # ---------------------------------------------------------------------------
 
 @app.post("/auth/register", status_code=201)
-async def auth_register(
-    req: RegisterRequest,
-    current_user: dict = Depends(require_role("admin")),
-) -> dict:
-    """Register a new user account (admin only)."""
+async def auth_register(req: RegisterRequest) -> dict:
+    """Register a new user account (always assigns lowest-privilege 'viewer' role)."""
     try:
         return await register_user(req)
     except HTTPException:

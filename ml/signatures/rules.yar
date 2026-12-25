@@ -65,17 +65,18 @@ rule Telnet_Root_Access
 rule SYN_Flood_Pattern
 {
     meta:
-        description = "High SYN-error rate connection — characteristic of SYN flood DoS or port scanning"
+        description = "High SYN-error rate burst — characteristic of SYN flood DoS or port scanning"
         author = "SentinelAI Phase 13"
         severity = "high"
 
     strings:
-        $flag       = "flag=S0"
-        $high_serr  = /serror_rate=0\.(8|9)\d*/
-        $full_serr  = "serror_rate=1.0"
+        $flag        = "flag=S0"
+        $high_serr   = /serror_rate=0\.(8|9)\d*/
+        $full_serr   = "serror_rate=1.0"
+        $burst_count = /\bcount=([5-9]|\d{2,})\b/
 
     condition:
-        $flag and ($high_serr or $full_serr)
+        $flag and ($high_serr or $full_serr) and $burst_count
 }
 
 
@@ -135,15 +136,17 @@ rule HTTP_Privilege_Escalation
 rule Multi_Host_Reconnaissance
 {
     meta:
-        description = "Connection with very high diff_srv_rate and low duration — network reconnaissance / port sweep"
+        description = "Connection burst with high diff_srv_rate, low duration, and failed probes — network reconnaissance / port sweep"
         author = "SentinelAI Phase 13"
         severity = "medium"
 
     strings:
-        $short_dur  = "duration=0"
+        $short_dur  = /\bduration=0(\.\d+)?\b/
         $high_diff  = /diff_srv_rate=0\.(6|7|8|9)\d*/
         $full_diff  = "diff_srv_rate=1.0"
+        $scan_count = /\bcount=([6-9]|\d{2,})\b/
+        $bad_flag   = /flag=(S0|REJ|RSTO|RSTOS0|SH|RSTRH)/
 
     condition:
-        $short_dur and ($high_diff or $full_diff)
+        $short_dur and ($high_diff or $full_diff) and $scan_count and $bad_flag
 }

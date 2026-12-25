@@ -8,13 +8,12 @@ import { Shield, Eye, EyeOff, ArrowRight, AlertCircle, Lock, Fingerprint, Cpu, A
 import dynamic from "next/dynamic";
 import { SentinelLogo } from "@/components/ui/sentinel-logo";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
+import { getApiBase } from "@/lib/api";
 
 const CyberBackground = dynamic(
   () => import("@/components/three/CyberBackground"),
   { ssr: false }
 );
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 // ── Auth helpers ─────────────────────────────────────────────────────────────
 function saveToken(token: string, username: string) {
@@ -77,7 +76,7 @@ export default function LoginPage() {
 
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/auth/login`, {
+      const res = await fetch(`${getApiBase()}/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username: username.trim(), password }),

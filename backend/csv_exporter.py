@@ -29,6 +29,7 @@ logger = logging.getLogger("sentinel.csv_exporter")
 
 CSV_DIR = _PROJECT_ROOT / "data" / "csv"
 HONEYPOT_LOG_PATH = _PROJECT_ROOT / "data" / "honeypot_events.json"
+PROJECT_SURICATA_EVE = _PROJECT_ROOT / "data" / "suricata_logs" / "eve.json"
 SURICATA_LOG_FALLBACK = _PROJECT_ROOT / "data" / "eve.json"
 DEFAULT_SURICATA_EVE = Path(r"C:\Users\User\suricata\log\sentinel\eve.json")
 
@@ -76,23 +77,38 @@ def list_exported_csvs() -> list[dict[str, Any]]:
     return files
 
 
+def _safe_non_empty(path: Path) -> bool:
+    """Return True if *path* exists and has size > 0 without raising on permissions."""
+    try:
+        return path.exists() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def _find_suricata_eve_path() -> Path | None:
     """Locate the best available eve.json log file."""
-    # 1. Active Suricata sentinel log dir
-    if DEFAULT_SURICATA_EVE.exists() and DEFAULT_SURICATA_EVE.stat().st_size > 0:
+    # 1. Project-local Suricata log dir (matches SuricataIngestor.DEFAULT_LOG_DIR)
+    if _safe_non_empty(PROJECT_SURICATA_EVE):
+        return PROJECT_SURICATA_EVE
+
+    # 2. Active external Suricata sentinel log dir
+    if _safe_non_empty(DEFAULT_SURICATA_EVE):
         return DEFAULT_SURICATA_EVE
 
-    # 2. Project-level data/eve.json
-    if SURICATA_LOG_FALLBACK.exists() and SURICATA_LOG_FALLBACK.stat().st_size > 0:
+    # 3. Project-level data/eve.json
+    if _safe_non_empty(SURICATA_LOG_FALLBACK):
         return SURICATA_LOG_FALLBACK
 
-    # 3. Known test eve.json directories from Suricata installation
+    # 4. Known test eve.json directories from Suricata installation
     suricata_base = Path(r"C:\Users\User\suricata\log")
-    if suricata_base.exists():
-        for sub in ("ingest_test", "ingest_test2", "ingest_test3", "test", "nmap_test"):
-            candidate = suricata_base / sub / "eve.json"
-            if candidate.exists() and candidate.stat().st_size > 0:
-                return candidate
+    try:
+        if suricata_base.exists():
+            for sub in ("ingest_test", "ingest_test2", "ingest_test3", "test", "nmap_test"):
+                candidate = suricata_base / sub / "eve.json"
+                if _safe_non_empty(candidate):
+                    return candidate
+    except OSError:
+        pass
 
     return None
 

@@ -22,15 +22,18 @@ import { Search, Check, X, Flag, ShieldAlert, Info, Zap, Copy } from "lucide-rea
 import { DatasetUploadView } from "@/components/dataset-upload-view";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { SentinelLogo } from "@/components/ui/sentinel-logo";
+import {
+  SeverityDonutChart,
+  SourceBarChart,
+  EventTimelineChart,
+  RiskComparisonRadar,
+  MitreAttackChart,
+  TopAttackersPanel,
+} from "@/components/ui/threat-charts";
+import { ExternalAttackModal } from "@/components/ui/external-attack-modal";
+import DashboardBackground from "@/components/home/DashboardBackground";
+import { getApiBase, getAuthHeaders, getStoredToken } from "@/lib/api";
 import dynamic from "next/dynamic";
-
-const API_BASE = "http://localhost:8000";
-
-function getAuthHeaders(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  const token = localStorage.getItem("sentinel_token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
 
 /* ────────────────────────────────────────────────────────────────────────── */
 /* Tiny mini-sparkline using SVG path                                         */
@@ -260,6 +263,8 @@ function SourceBadge({ source }: { source?: string }) {
     replay:         { bg: "bg-blue-50 border-blue-200",       text: "text-blue-700",    label: "Replay" },
     live_capture:   { bg: "bg-teal-50 border-teal-200",       text: "text-teal-700",    label: "Live Capture" },
     dataset_upload: { bg: "bg-indigo-50 border-indigo-200",   text: "text-indigo-700",  label: "Dataset Upload" },
+    external_api:   { bg: "bg-orange-50 border-orange-200",   text: "text-orange-700",  label: "External IP" },
+    api:            { bg: "bg-amber-50 border-amber-200",     text: "text-amber-700",   label: "API Ingest" },
   };
   const c = config[source] || { bg: "bg-slate-50 border-slate-200", text: "text-slate-600", label: source };
   return (
@@ -420,14 +425,42 @@ function countryCodeToFlag(code: string | null | undefined): string {
   );
 }
 
-function EnrichmentPanel({ enrichment }: { enrichment?: IPEnrichment | null }) {
-  if (!enrichment) return null;
+function normalizeDisplayIp(ip?: string | number | null): string | null {
+  if (ip === null || ip === undefined) return null;
+  const s = String(ip).trim();
+  const low = s.toLowerCase();
+  if (!s || low === "unknown" || low === "none" || low === "nan") {
+    return null;
+  }
+  return s;
+}
 
-  const { ip, ip_type, reputation, geolocation } = enrichment;
-  const hasGeo = geolocation && geolocation.source !== "unavailable" && geolocation.country;
-  const hasRep = reputation && reputation.source !== "unavailable" && reputation.abuse_confidence_score !== null;
+function EnrichmentPanel({
+  enrichment,
+  fallbackIp,
+  fallbackDstIp,
+}: {
+  enrichment?: IPEnrichment | null;
+  fallbackIp?: string | null;
+  fallbackDstIp?: string | null;
+}) {
+  const resolvedIp = normalizeDisplayIp(enrichment?.ip) || normalizeDisplayIp(fallbackIp);
+  if (!resolvedIp) return null;
 
-  if (!hasGeo && !hasRep) return null;
+  const ip_type = enrichment?.ip_type;
+  const reputation = enrichment?.reputation;
+  const geolocation = enrichment?.geolocation;
+  const isLocalSubnet =
+    geolocation?.source === "local-subnet" || reputation?.source === "local-subnet";
+  const hasGeo = Boolean(
+    geolocation && geolocation.source !== "unavailable" && geolocation.country
+  );
+  const hasRep = Boolean(
+    reputation &&
+      reputation.source !== "unavailable" &&
+      reputation.abuse_confidence_score !== null &&
+      reputation.abuse_confidence_score !== undefined
+  );
 
   const abuseScore = reputation?.abuse_confidence_score ?? 0;
   const abuseColor =
@@ -438,42 +471,70 @@ function EnrichmentPanel({ enrichment }: { enrichment?: IPEnrichment | null }) {
 
   const countryCode = geolocation?.country_code || reputation?.country_code || null;
   const flag = countryCodeToFlag(countryCode);
+  const dstIp = normalizeDisplayIp(fallbackDstIp);
 
   return (
     <div className="mt-2 p-3 rounded-xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/50">
-      <div className="flex items-center gap-2 mb-2">
+      <div className="flex items-center gap-2 mb-2 flex-wrap">
         <svg className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <circle cx="12" cy="12" r="10" />
           <path d="M2 12h20" />
           <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
         </svg>
-        <span className="text-xs font-semibold text-blue-700 dark:text-blue-300">IP Enrichment</span>
+        <span className="text-xs font-semibold text-blue-700 dark:text-blue-300">IP & GeoIP</span>
         <code className="text-[0.65rem] font-mono text-slate-600 dark:text-slate-300 bg-white dark:bg-[#111827] px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700">
-          {ip}
+          {resolvedIp}
         </code>
+        {dstIp && dstIp !== resolvedIp && (
+          <>
+            <span className="text-[0.65rem] text-slate-400 dark:text-slate-500">→</span>
+            <code className="text-[0.65rem] font-mono text-slate-600 dark:text-slate-300 bg-white dark:bg-[#111827] px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700">
+              {dstIp}
+            </code>
+          </>
+        )}
         {ip_type === "simulated" && (
-          <span className="text-[0.6rem] text-amber-600 dark:text-amber-400 italic">(simulated IP — NSL-KDD)</span>
+          <span className="text-[0.6rem] text-amber-600 dark:text-amber-400 italic">(simulated IP — benchmark)</span>
+        )}
+        {isLocalSubnet && (
+          <span className="text-[0.6rem] font-medium px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+            Internal / LAN
+          </span>
         )}
       </div>
-      <div className="grid grid-cols-2 gap-3 text-xs">
-        {hasGeo && (
-          <div className="space-y-1">
-            <div className="flex items-center gap-1.5">
-              <span className="text-base leading-none">{flag}</span>
-              <span className="text-slate-700 dark:text-slate-200 font-medium">
-                {geolocation.city && `${geolocation.city}, `}{geolocation.country}
-              </span>
-            </div>
-            {geolocation.region && <div className="text-slate-500 dark:text-slate-400 pl-6">{geolocation.region}</div>}
-            {geolocation.isp && <div className="text-slate-500 dark:text-slate-400 pl-6 truncate" title={geolocation.isp}>ISP: {geolocation.isp}</div>}
-            {geolocation.lat !== null && geolocation.lon !== null && (
-              <div className="text-slate-400 dark:text-slate-500 pl-6 font-mono text-[0.6rem]">
-                {geolocation.lat.toFixed(2)}, {geolocation.lon.toFixed(2)}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        <div className="space-y-1">
+          {hasGeo && geolocation ? (
+            <>
+              <div className="flex items-center gap-1.5">
+                {flag && <span className="text-base leading-none">{flag}</span>}
+                <span className="text-slate-700 dark:text-slate-200 font-medium">
+                  {geolocation.city && `${geolocation.city}, `}{geolocation.country}
+                </span>
               </div>
-            )}
-          </div>
-        )}
-        {hasRep && (
+              {geolocation.region && (
+                <div className={`text-slate-500 dark:text-slate-400 ${flag ? "pl-6" : ""}`}>
+                  {geolocation.region}
+                </div>
+              )}
+              {geolocation.isp && (
+                <div className={`text-slate-500 dark:text-slate-400 truncate ${flag ? "pl-6" : ""}`} title={geolocation.isp}>
+                  ISP: {geolocation.isp}
+                </div>
+              )}
+              {typeof geolocation.lat === "number" && typeof geolocation.lon === "number" && (
+                <div className={`text-slate-400 dark:text-slate-500 font-mono text-[0.6rem] ${flag ? "pl-6" : ""}`}>
+                  {geolocation.lat.toFixed(2)}, {geolocation.lon.toFixed(2)}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="text-slate-500 dark:text-slate-400 italic">
+              GeoIP location unavailable (offline or unresolvable address)
+            </div>
+          )}
+        </div>
+        {hasRep && reputation && (
           <div className="space-y-1">
             <div className="flex items-center gap-1.5">
               <span className="text-slate-500 dark:text-slate-400">Abuse Score:</span>
@@ -737,7 +798,7 @@ function EventCard({
             <div className="flex items-center gap-2 flex-wrap">
               <PredictionBadge prediction={event.prediction} />
               <span className="text-[0.65rem] font-medium text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded-full">
-                {(event.confidence * 100).toFixed(0)}%
+                {typeof event.confidence === "number" ? (event.confidence * 100).toFixed(0) : "?"}%
               </span>
               {event.ml_confidence_note && (
                 <span className="text-[0.6rem] font-medium text-amber-500 bg-amber-50 px-1.5 py-0.5 rounded-full">
@@ -837,7 +898,19 @@ function EventCard({
           </CollapsibleTrigger>
           <CollapsibleContent>
             <div className="mt-2 p-3 rounded-xl bg-slate-50 dark:bg-[#1E293B] border border-slate-200 dark:border-slate-700 text-sm leading-relaxed space-y-2">
-              <EnrichmentPanel enrichment={event.ip_enrichment} />
+              <EnrichmentPanel
+                enrichment={event.ip_enrichment}
+                fallbackIp={
+                  normalizeDisplayIp(event.source_ip) ||
+                  normalizeDisplayIp(event.network_meta?.src_ip) ||
+                  normalizeDisplayIp(event.honeypot_meta?.src_ip) ||
+                  normalizeDisplayIp(event.raw_event?.src_ip)
+                }
+                fallbackDstIp={
+                  normalizeDisplayIp(event.destination_ip) ||
+                  normalizeDisplayIp(event.network_meta?.dst_ip)
+                }
+              />
               <HoneypotProbePanel meta={event.honeypot_meta} />
               <SuricataAlertPanel meta={event.suricata_meta} network={event.network_meta} />
               {event.source === "live_capture" && (
@@ -918,44 +991,30 @@ interface StatsData {
 }
 
 function StatsOverview({
+  stats,
+  onRefreshStats,
   onApprove,
   onReject,
   onInvestigate,
   onFalsePositive,
 }: {
+  stats: StatsData | null;
+  onRefreshStats: () => void;
   onApprove?: (id: string) => Promise<boolean>;
   onReject?: (id: string) => Promise<boolean>;
   onInvestigate?: (id: string) => Promise<boolean>;
   onFalsePositive?: (id: string) => Promise<boolean>;
 }) {
-  const [stats, setStats] = useState<StatsData | null>(null);
   const [activeModal, setActiveModal] = useState<{ title: string; filter: Record<string, string> } | null>(null);
   const [modalEvents, setModalEvents] = useState<SentinelEvent[]>([]);
   const [modalLoading, setModalLoading] = useState(false);
-
-  const fetchStats = useCallback(async () => {
-    try {
-      const res = await fetch(`${API_BASE}/stats/overview`, { headers: getAuthHeaders() });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data && typeof data.total_events === "number") {
-        setStats(data);
-      }
-    } catch { /* silent fail */ }
-  }, []);
-
-  useEffect(() => {
-    fetchStats();
-    const id = setInterval(fetchStats, 15000);
-    return () => clearInterval(id);
-  }, [fetchStats]);
 
   const openFilterModal = async (title: string, filter: Record<string, string>) => {
     setActiveModal({ title, filter });
     setModalLoading(true);
     try {
       const query = new URLSearchParams(filter).toString();
-      const res = await fetch(`${API_BASE}/events/filter?${query}`, { headers: getAuthHeaders() });
+      const res = await fetch(`${getApiBase()}/events/filter?${query}`, { headers: getAuthHeaders() });
       if (!res.ok) {
         setModalEvents([]);
         return;
@@ -1135,25 +1194,25 @@ function StatsOverview({
                       onApprove={async (id) => {
                         const ok = onApprove ? await onApprove(id) : false;
                         if (ok) setModalEvents(prev => prev.map(e => e.event_id === id ? { ...e, status: "approved" } : e));
-                        fetchStats();
+                        onRefreshStats();
                         return ok;
                       }}
                       onReject={async (id) => {
                         const ok = onReject ? await onReject(id) : false;
                         if (ok) setModalEvents(prev => prev.map(e => e.event_id === id ? { ...e, status: "rejected" } : e));
-                        fetchStats();
+                        onRefreshStats();
                         return ok;
                       }}
                       onInvestigate={async (id) => {
                         const ok = onInvestigate ? await onInvestigate(id) : false;
                         if (ok) setModalEvents(prev => prev.map(e => e.event_id === id ? { ...e, status: "investigating" } : e));
-                        fetchStats();
+                        onRefreshStats();
                         return ok;
                       }}
                       onFalsePositive={async (id) => {
                         const ok = onFalsePositive ? await onFalsePositive(id) : false;
                         if (ok) setModalEvents(prev => prev.map(e => e.event_id === id ? { ...e, status: "false_positive" } : e));
-                        fetchStats();
+                        onRefreshStats();
                         return ok;
                       }}
                     />
@@ -1164,6 +1223,62 @@ function StatsOverview({
           </div>
         )}
       </AnimatePresence>
+    </div>
+  );
+}
+
+/* ────────────────────────────────────────────────────────────────────────── */
+/* Threat Analytics Charts Section                                           */
+/* ────────────────────────────────────────────────────────────────────────── */
+
+function ThreatAnalyticsSection({
+  events,
+  stats,
+}: {
+  events: SentinelEvent[];
+  stats: StatsData | null;
+}) {
+  const hasStats = Boolean(stats && stats.total_events > 0);
+  const hasEvents = events.length > 0;
+
+  if (!hasStats && !hasEvents) return null;
+
+  return (
+    <div className="mb-5">
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-2">
+          <div className="w-1.5 h-5 rounded-full bg-gradient-to-b from-violet-500 to-indigo-300" />
+          <span className="text-sm font-bold text-slate-700 dark:text-slate-200">Threat Analytics &amp; Visual Telemetry</span>
+          <span className="relative flex h-2 w-2 ml-1">
+            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-violet-400 opacity-75" />
+            <span className="relative inline-flex rounded-full h-2 w-2 bg-violet-500" />
+          </span>
+        </div>
+        <span className="text-[0.65rem] text-slate-400">Auto-updating with live pipeline</span>
+      </div>
+
+      {/* Row 1: Severity donut + Source bar + Chronological Stream Timeline */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mb-3">
+        {hasStats && stats?.by_llm_severity && (
+          <SeverityDonutChart data={stats.by_llm_severity} title="AI Severity Breakdown" />
+        )}
+        {hasStats && stats?.by_source && (
+          <SourceBarChart data={stats.by_source} />
+        )}
+        <EventTimelineChart events={events} />
+      </div>
+
+      {/* Row 2: Dual Risk Radar + MITRE ATT&CK Techniques + Top Source IPs */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+        {hasStats && stats?.by_llm_severity && stats?.by_risk_class && (
+          <RiskComparisonRadar
+            llmSeverity={stats.by_llm_severity}
+            riskClass={stats.by_risk_class}
+          />
+        )}
+        <MitreAttackChart events={events} />
+        <TopAttackersPanel events={events} />
+      </div>
     </div>
   );
 }
@@ -1200,7 +1315,7 @@ function HistoryView({ onExportCsv }: { onExportCsv?: (source: "suricata" | "hon
   const fetchHistory = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/events/history?limit=50`, { headers: getAuthHeaders() });
+      const res = await fetch(`${getApiBase()}/events/history?limit=50`, { headers: getAuthHeaders() });
       if (!res.ok) {
         setHistory([]);
         return;
@@ -1252,9 +1367,9 @@ function HistoryView({ onExportCsv }: { onExportCsv?: (source: "suricata" | "hon
           <p className="text-slate-400 text-sm">Loading history...</p>
         </div>
       ) : history.length === 0 ? (
-        <div className="text-center py-16 rounded-2xl border border-dashed border-slate-300 bg-slate-50">
+        <div className="text-center py-16 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#111827]">
           <div className="text-4xl mb-3">📋</div>
-          <p className="text-slate-500 text-sm max-w-xs mx-auto">
+          <p className="text-slate-500 dark:text-slate-400 text-sm max-w-xs mx-auto">
             No resolved events yet. Approve or reject some events from the Live Feed first.
           </p>
         </div>
@@ -1276,6 +1391,8 @@ function HistoryView({ onExportCsv }: { onExportCsv?: (source: "suricata" | "hon
 export default function Home() {
   const {
     events,
+    statsTick,
+    bumpStatsTick,
     connected,
     replaying,
     honeypotRunning,
@@ -1300,6 +1417,7 @@ export default function Home() {
     liveCaptureLoading,
     startLiveCapture,
     stopLiveCapture,
+    fetchInterfaces,
     fetchLiveInterfaces,
     checkLiveCaptureStatus,
     clearEvents,
@@ -1316,10 +1434,26 @@ export default function Home() {
   const [showLiveSnifferPanel, setShowLiveSnifferPanel] = useState<boolean>(true);
   const [mounted, setMounted] = useState(false);
   const [currentUser, setCurrentUser] = useState<string>("");
+  const [stats, setStats] = useState<StatsData | null>(null);
+  const [feedFilter, setFeedFilter] = useState<"all" | "flagged" | "pending" | "critical_high">("all");
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [externalModalOpen, setExternalModalOpen] = useState<boolean>(false);
+
+  const fetchStats = useCallback(async () => {
+    if (!getStoredToken()) return;
+    try {
+      const res = await fetch(`${getApiBase()}/stats/overview`, { headers: getAuthHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && typeof data.total_events === "number") {
+        setStats(data);
+      }
+    } catch { /* silent fail */ }
+  }, []);
 
   useEffect(() => {
     setMounted(true);
-    const token = localStorage.getItem("sentinel_token");
+    const token = getStoredToken();
     const user = localStorage.getItem("sentinel_user");
     if (!token) {
       window.location.href = "/login";
@@ -1328,11 +1462,23 @@ export default function Home() {
     if (user) {
       setCurrentUser(user);
     }
-  }, []);
+    fetchStats();
+    const id = setInterval(fetchStats, 15000);
+    return () => clearInterval(id);
+  }, [fetchStats]);
 
   useEffect(() => {
-    if (!selectedInterface && defaultInterface) setSelectedInterface(defaultInterface);
-  }, [defaultInterface, selectedInterface]);
+    if (statsTick > 0) {
+      fetchStats();
+    }
+  }, [statsTick, fetchStats]);
+
+  useEffect(() => {
+    if (!selectedInterface && defaultInterface) {
+      const match = interfaces.find((i) => i.name === defaultInterface);
+      setSelectedInterface(match?.ip || defaultInterface);
+    }
+  }, [defaultInterface, interfaces, selectedInterface]);
 
   useEffect(() => {
     if (!selectedLiveInterface && defaultLiveInterface) setSelectedLiveInterface(defaultLiveInterface);
@@ -1346,6 +1492,41 @@ export default function Home() {
     );
   }, [liveInterfaces, selectedLiveInterface, defaultLiveInterface]);
 
+  const filteredEvents = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return events.filter((ev) => {
+      const isFlagged =
+        ev.prediction === "anomaly" ||
+        ev.prediction === "honeypot" ||
+        ev.prediction === "suricata_alert" ||
+        (ev.signature_matches?.length ?? 0) > 0;
+      if (feedFilter === "flagged" && !isFlagged) return false;
+      if (feedFilter === "pending" && ev.status !== "pending_review") return false;
+      if (feedFilter === "critical_high" && ev.severity !== "Critical" && ev.severity !== "High") return false;
+
+      if (!q) return true;
+      const haystack = [
+        ev.event_id,
+        ev.source,
+        ev.prediction,
+        ev.severity,
+        ev.triage,
+        ev.ip_enrichment?.ip,
+        ev.network_meta?.src_ip,
+        ev.network_meta?.dst_ip,
+        ev.honeypot_meta?.src_ip,
+        ev.source_ip,
+        String(ev.raw_event?.protocol_type ?? ""),
+        String(ev.raw_event?.service ?? ""),
+        ...(ev.attack_techniques?.map((t) => `${t.id} ${t.name}`) ?? []),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [events, feedFilter, searchQuery]);
+
   const [activeTab, setActiveTab] = useState<"live" | "history" | "upload" | "rnd">("live");
   const [downloadingCsv, setDownloadingCsv] = useState<string | null>(null);
   const [csvNotice, setCsvNotice] = useState<{ msg: string; isError: boolean } | null>(null);
@@ -1354,7 +1535,7 @@ export default function Home() {
     setDownloadingCsv(source);
     setCsvNotice(null);
     try {
-      const res = await fetch(`${API_BASE}/logs/export/csv/${source}`, { headers: getAuthHeaders() });
+      const res = await fetch(`${getApiBase()}/logs/export/csv/${source}`, { headers: getAuthHeaders() });
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
         throw new Error(errJson.detail || `Failed to export ${source} CSV (${res.status})`);
@@ -1390,7 +1571,8 @@ export default function Home() {
   ];
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-[#F4F7FE] via-[#F0F9FF] to-[#F0FDF4] dark:from-[#0B1120] dark:via-[#0F172A] dark:to-[#0B1120] text-[#0B1B3A] dark:text-slate-200">
+    <div className="relative min-h-screen bg-gradient-to-br from-[#F4F7FE] via-[#F0F9FF] to-[#F0FDF4] dark:from-[#0B1120] dark:via-[#0F172A] dark:to-[#0B1120] text-[#0B1B3A] dark:text-slate-200">
+      <DashboardBackground />
 
       {/* Auth error banner */}
       {authError && (
@@ -1431,7 +1613,7 @@ export default function Home() {
       </nav>
 
       {/* ── Main Content ── */}
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
 
         {/* Page header with gradient */}
         <div className="mb-6 p-5 rounded-2xl bg-gradient-to-r from-indigo-600 via-indigo-500 to-blue-500 text-white shadow-lg shadow-indigo-500/20">
@@ -1560,21 +1742,52 @@ export default function Home() {
                   ) : (
                     <Button size="sm" variant="outline" onClick={stopHoneypot} className="bg-fuchsia-50 hover:bg-fuchsia-100 text-fuchsia-700 border-fuchsia-200">Stop Honeypot</Button>
                   )}
-                  <div className="flex items-center gap-1.5">
-                    {!suricataRunning && interfaces.length > 0 && (
-                      <select
-                        id="suricata-interface-select"
-                        value={selectedInterface || defaultInterface}
-                        onChange={(e) => setSelectedInterface(e.target.value)}
-                        className="h-8 px-2 py-1 text-xs bg-white border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                        title="Select network interface for Suricata live capture"
-                      >
-                        {interfaces.map((iface) => (
-                          <option key={iface.name} value={iface.name}>
-                            {iface.name} {iface.ip ? `(${iface.ip})` : ""} {iface.is_default ? "★ default" : ""}
-                          </option>
-                        ))}
-                      </select>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {!suricataRunning && (
+                      <>
+                        {interfaces.length > 0 && (
+                          <select
+                            id="suricata-interface-select"
+                            value={
+                              interfaces.some((i) => (i.ip || i.name) === selectedInterface)
+                                ? selectedInterface
+                                : ""
+                            }
+                            onChange={(e) => {
+                              if (e.target.value) setSelectedInterface(e.target.value);
+                            }}
+                            className="h-8 px-2 py-1 text-xs bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            title="Select network adapter or IP for Suricata live capture"
+                          >
+                            <option value="">Custom IP…</option>
+                            {interfaces.map((iface) => {
+                              const val = iface.ip || iface.name;
+                              return (
+                                <option key={iface.name} value={val}>
+                                  {iface.name} {iface.ip ? `(${iface.ip})` : ""} {iface.is_default ? "★ default" : ""}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        )}
+                        <input
+                          id="suricata-ip-input"
+                          type="text"
+                          value={selectedInterface}
+                          onChange={(e) => setSelectedInterface(e.target.value)}
+                          placeholder="IP e.g. 10.175.70.180"
+                          title="Suricata bind IPv4 address (required on Windows) or interface name"
+                          className="h-8 w-36 px-2 py-1 text-xs font-mono bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => { setSelectedInterface(""); fetchInterfaces(); }}
+                          title="Rescan Wi-Fi / Hotspot IPs for Suricata"
+                          className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 text-xs cursor-pointer"
+                        >
+                          ↻
+                        </button>
+                      </>
                     )}
                     {!suricataRunning ? (
                       <Button id="suricata-start-btn" size="sm" variant="suricata"
@@ -1583,7 +1796,7 @@ export default function Home() {
                       </Button>
                     ) : (
                       <Button id="suricata-stop-btn" size="sm" variant="outline" onClick={stopSuricata}
-                        className="bg-cyan-50 hover:bg-cyan-100 text-cyan-700 border-cyan-200">
+                        className="bg-cyan-50 hover:bg-cyan-100 text-cyan-700 border-cyan-200 dark:bg-cyan-950/40 dark:text-cyan-300 dark:border-cyan-800">
                         Stop Suricata
                       </Button>
                     )}
@@ -1593,8 +1806,18 @@ export default function Home() {
 
               <Button size="sm" variant="outline" onClick={clearEvents}>Clear</Button>
 
-              {/* Right-aligned exports */}
+              {/* Right-aligned actions & exports */}
               <div className="flex items-center gap-2 sm:ml-auto flex-wrap">
+                <Button
+                  id="external-attack-modal-btn"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setExternalModalOpen(true)}
+                  className="text-xs bg-orange-50 hover:bg-orange-100 text-orange-700 border-orange-200 dark:bg-orange-950/40 dark:text-orange-300 dark:border-orange-800 gap-1.5 font-semibold"
+                  title="Send test threats or connect external devices / IPs"
+                >
+                  <span>🎯</span><span>External Attack / Simulate</span>
+                </Button>
                 <Button id="live-upload-dataset-btn" size="sm" variant="outline" onClick={() => setActiveTab("upload")}
                   className="text-xs bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-200 gap-1.5 font-semibold">
                   <span>📁</span><span>Upload Dataset</span>
@@ -1704,7 +1927,7 @@ export default function Home() {
                     </Button>
                   )}
 
-                  <button type="button" onClick={() => fetchLiveInterfaces()} disabled={liveCaptureRunning || liveCaptureLoading}
+                  <button type="button" onClick={() => { setSelectedLiveInterface(""); fetchLiveInterfaces(); }} disabled={liveCaptureRunning || liveCaptureLoading}
                     title="Rescan network adapters"
                     className="p-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-500 hover:text-slate-800 disabled:opacity-40 transition-colors">
                     <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1793,13 +2016,69 @@ export default function Home() {
 
             {/* MongoDB live stats overview */}
             <StatsOverview
+              stats={stats}
+              onRefreshStats={fetchStats}
               onApprove={approveEvent}
               onReject={rejectEvent}
               onInvestigate={investigateEvent}
               onFalsePositive={markFalsePositive}
             />
 
+            {/* ── Threat Analytics Charts ── */}
+            <ThreatAnalyticsSection events={events} stats={stats} />
 
+            {/* Live Feed Filter & Search Bar */}
+            {events.length > 0 && (
+              <div className="mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white dark:bg-[#111827] rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2.5 shadow-sm">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {(
+                    [
+                      { key: "all", label: `All (${events.length})` },
+                      {
+                        key: "flagged",
+                        label: `Flagged (${events.filter((e) => e.prediction !== "normal" || (e.signature_matches?.length ?? 0) > 0).length})`,
+                      },
+                      {
+                        key: "pending",
+                        label: `Pending (${events.filter((e) => e.status === "pending_review").length})`,
+                      },
+                      {
+                        key: "critical_high",
+                        label: "Critical / High",
+                      },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.key}
+                      type="button"
+                      onClick={() => setFeedFilter(f.key)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        feedFilter === f.key
+                          ? "bg-indigo-600 text-white shadow-sm"
+                          : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1 sm:w-64">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Filter IP, protocol, T1046..."
+                      className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <span className="text-[0.65rem] text-slate-400 whitespace-nowrap tabular-nums">
+                    {filteredEvents.length} shown
+                  </span>
+                </div>
+              </div>
+            )}
 
             {/* Event Feed */}
             {wsStatus === "connecting" && events.length === 0 ? (
@@ -1833,15 +2112,30 @@ export default function Home() {
               <div className="text-center py-20 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827]">
                 <div className="text-5xl mb-4">🛡️</div>
                 <h3 className="text-base font-bold text-slate-700 dark:text-slate-200 mb-1">No alerts yet</h3>
-                <p className="text-slate-400 text-sm max-w-xs mx-auto">
-                  Click <strong>▶ Start Replay</strong> to stream benchmark traffic, or activate <strong>Live Sniffer</strong> to capture real network packets.
+                <p className="text-slate-400 text-sm max-w-xs mx-auto mb-4">
+                  Click <strong>▶ Start Replay</strong> to stream benchmark traffic, activate <strong>Live Sniffer</strong>, or simulate an external threat.
                 </p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setExternalModalOpen(true)}
+                  className="text-xs gap-1.5"
+                >
+                  <span>🎯</span> Send External Threat / Test Guide
+                </Button>
+              </div>
+            ) : filteredEvents.length === 0 ? (
+              <div className="text-center py-12 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827]">
+                <p className="text-slate-500 dark:text-slate-400 text-sm mb-2">No events match your current filter.</p>
+                <Button size="xs" variant="outline" onClick={() => { setFeedFilter("all"); setSearchQuery(""); }}>
+                  Reset Filters
+                </Button>
               </div>
             ) : (
               <AnimatePresence initial={false}>
-                {events.map((ev, i) => (
+                {filteredEvents.map((ev, i) => (
                   <motion.div
-                    key={`live-${i}-${ev.event_id || ev.event_index}`}
+                    key={ev._uiKey || ev.event_id || `idx-${ev.event_index}-${i}`}
                     initial={{ opacity: 0, y: -10 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.22, ease: "easeOut" }}
@@ -1861,7 +2155,13 @@ export default function Home() {
         ) : activeTab === "history" ? (
           <HistoryView onExportCsv={handleDownloadCsv} />
         ) : activeTab === "upload" ? (
-          <DatasetUploadView onViewLiveFeed={() => setActiveTab("live")} />
+          <DatasetUploadView
+            onViewLiveFeed={() => setActiveTab("live")}
+            onUploadSuccess={() => {
+              fetchStats();
+              bumpStatsTick();
+            }}
+          />
         ) : (
           /* Comparative R&D Study tab */
           <div className="space-y-5">
@@ -1923,6 +2223,18 @@ export default function Home() {
           </div>
         )}
       </div>
+
+      {/* External Device / IP Threat Simulation & Guide Modal */}
+      <ExternalAttackModal
+        open={externalModalOpen}
+        onClose={() => setExternalModalOpen(false)}
+        onIngested={() => {
+          fetchStats();
+          bumpStatsTick();
+        }}
+        honeypotRunning={honeypotRunning}
+        liveCaptureRunning={liveCaptureRunning}
+      />
     </div>
   );
 }

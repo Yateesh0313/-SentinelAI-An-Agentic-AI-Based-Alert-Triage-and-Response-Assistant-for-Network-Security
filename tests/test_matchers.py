@@ -143,3 +143,41 @@ def test_yara_clean_event():
     }
     matches = match_signatures(event)
     assert len(matches) == 0
+
+
+def test_yara_benign_idle_traffic_not_false_flagged():
+    """Normal chat/router traffic and single blocked SYN timeouts must not trigger YARA alerts."""
+    # Idle XMPP/WhatsApp session or router DNS/ICMP with mixed service rate
+    router_icmp = {
+        "duration": 0, "protocol_type": "icmp", "service": "other", "flag": "SF",
+        "src_bytes": 217, "dst_bytes": 0, "count": 41, "diff_srv_rate": 0.95,
+    }
+    assert match_signatures(router_icmp) == []
+
+    chat_xmpp = {
+        "duration": 0, "protocol_type": "tcp", "service": "other", "flag": "S1",
+        "src_bytes": 3418, "dst_bytes": 3762, "count": 4, "diff_srv_rate": 0.75,
+    }
+    assert match_signatures(chat_xmpp) == []
+
+    # Lone single-packet blocked connection (count=1)
+    single_timeout = {
+        "duration": 0, "protocol_type": "tcp", "service": "http", "flag": "S0",
+        "count": 1, "serror_rate": 1.0,
+    }
+    assert match_signatures(single_timeout) == []
+
+    # Real port scan burst (REJ + count >= 6 + diff_srv_rate >= 0.6) MUST still match
+    real_scan = {
+        "duration": 0, "protocol_type": "tcp", "service": "private", "flag": "REJ",
+        "count": 12, "diff_srv_rate": 0.92,
+    }
+    assert "Multi_Host_Reconnaissance" in [m["rule"] for m in match_signatures(real_scan)]
+
+    # Real SYN flood burst MUST still match
+    real_syn = {
+        "duration": 0, "protocol_type": "tcp", "service": "http", "flag": "S0",
+        "count": 20, "serror_rate": 1.0,
+    }
+    assert "SYN_Flood_Pattern" in [m["rule"] for m in match_signatures(real_syn)]
+

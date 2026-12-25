@@ -252,6 +252,26 @@ class SuricataIngestor:
             self._console_log.close()
             return {"status": "error", "detail": f"Failed to start Suricata: {exc}"}
 
+        # Catch immediate startup crashes (e.g. invalid interface name/IP)
+        await asyncio.sleep(0.35)
+        rc = self._process.poll()
+        if rc is not None and rc != 0:
+            try:
+                self._console_log.flush()
+                self._console_log.close()
+            except Exception:
+                pass
+            tail = ""
+            try:
+                tail = console_log_path.read_text(encoding="utf-8", errors="ignore").strip()[-300:]
+            except Exception:
+                pass
+            self._process = None
+            detail = f"Suricata exited immediately (rc={rc}). Pass an active adapter IPv4 address (e.g. 10.175.70.180)."
+            if tail:
+                detail = f"{detail} Output: {tail}"
+            return {"status": "error", "detail": detail}
+
         self._running = True
         self._alert_count = 0
         self._start_time = time.time()

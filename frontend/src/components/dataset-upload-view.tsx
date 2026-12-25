@@ -3,8 +3,7 @@
 import React, { useState, useRef } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-
-const API_BASE = "http://localhost:8000";
+import { getApiBase } from "@/lib/api";
 
 interface UploadAlertSummary {
   event_id: string | null;
@@ -64,8 +63,10 @@ interface UploadErrorResponse {
 
 export function DatasetUploadView({
   onViewLiveFeed,
+  onUploadSuccess,
 }: {
   onViewLiveFeed?: () => void;
+  onUploadSuccess?: () => void;
 }) {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [modelType, setModelType] = useState<"xgboost" | "random_forest">("xgboost");
@@ -137,7 +138,7 @@ export function DatasetUploadView({
     // The browser automatically sets Content-Type: multipart/form-data; boundary=...
 
     try {
-      const res = await fetch(`${API_BASE}/dataset/upload`, {
+      const res = await fetch(`${getApiBase()}/dataset/upload`, {
         method: "POST",
         headers,
         body: formData,
@@ -196,6 +197,7 @@ export function DatasetUploadView({
       } else {
         const data = await res.json();
         setResult(data);
+        onUploadSuccess?.();
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Network error";
@@ -217,7 +219,7 @@ export function DatasetUploadView({
     setResult(null);
     setErrorResult(null);
     try {
-      const res = await fetch(`${API_BASE}/dataset/sample/${templateName}`);
+      const res = await fetch(`${getApiBase()}/dataset/sample/${templateName}`);
       if (!res.ok) throw new Error("Failed to fetch sample dataset");
       const blob = await res.blob();
       const filename = `${templateName}_sample.csv`;
