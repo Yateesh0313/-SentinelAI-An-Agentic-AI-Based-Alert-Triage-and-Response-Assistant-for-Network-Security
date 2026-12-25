@@ -8,9 +8,9 @@
 [![Next.js 16](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs)](https://nextjs.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![LangGraph](https://img.shields.io/badge/Agentic%20AI-LangGraph%20%2B%20Groq-FF6F00?logo=langchain&logoColor=white)](https://langchain-ai.github.io/langgraph/)
-[![Pytest](https://img.shields.io/badge/Tests-57%20Passed-success?logo=pytest&logoColor=white)](tests/)
+[![Pytest](https://img.shields.io/badge/Tests-115%20Passed-success?logo=pytest&logoColor=white)](tests/)
 
-> SentinelAI autonomously triages network intrusion alerts using an agentic AI pipeline—detecting anomalies with dual XGBoost models, enriching context with MITRE ATT&CK mapping, YARA signature matching, and IP reputation, then presenting risk-scored alerts to SOC analysts for human-in-the-loop approval—reducing mean-time-to-respond from hours to seconds.
+> SentinelAI autonomously triages network intrusion alerts using an agentic AI pipeline—detecting anomalies across benchmark datasets, live Wi-Fi/Hotspot packet streams, Suricata 7.0 IDS, a TCP honeypot, and external webhook ingestion; enriching every event with GeoIP/local-subnet context, AbuseIPDB reputation, YARA signatures, and MITRE ATT&CK mappings; then presenting risk-scored alerts with plain-English explanations to SOC analysts for human-in-the-loop approval.
 
 **Basaveshwar Engineering College (Autonomous), Bagalkote**  
 **Department of Computer Science & Engineering | Final Year B.E. Major Project | VTU 2027**  
@@ -27,93 +27,100 @@ Modern Security Operations Centers (SOCs) face an unsustainable influx of alerts
 - **SOC analyst burnout exceeds 65%**, directly caused by alert fatigue (SANS 2023 *SOC Survey*).
 - **Mean Time to Detect (MTTD)** a breach is **204 days** and Mean Time to Contain (MTTC) is **73 days** (IBM, *Cost of a Data Breach Report*).
 
-Manual triage is the bottleneck. SentinelAI automates the initial 90% of investigation—detection, feature mapping, threat intelligence enrichment, LLM reasoning, and risk scoring—surfacing decision-ready incidents to human analysts to approve, reject, or isolate with full auditability.
+Manual triage is the bottleneck. SentinelAI automates the initial 90% of investigation—detection, feature mapping, threat intelligence enrichment, LLM reasoning (with deterministic heuristic fallback), and risk scoring—surfacing decision-ready incidents to human analysts to approve, reject, investigate, or mark false positive with full auditability.
 
 ---
 
 ## 🔄 Complete End-to-End System Workflow
 
-The diagram below illustrates how raw events flow through ingestion, validation, dual-model ML inference, contextual enrichment, agentic AI reasoning, risk scoring, and human-in-the-loop governance:
+The diagram below illustrates how events flow through all six ingestion paths, normalization, dual/multi-model ML detection, GeoIP & threat intelligence enrichment, LangGraph agentic reasoning with automatic fallback, risk scoring, and human-in-the-loop governance:
 
 ```mermaid
 flowchart TD
     %% INGESTION
-    subgraph S1["1. Ingestion Layer"]
-        A1["Replay Engine<br/>(NSL-KDD Test+)"]
+    subgraph S1["1. Multi-Channel Ingestion Layer"]
+        A1["Replay Engine<br/>(NSL-KDD KDDTest+)"]
         A2["Multi-Schema CSV Upload<br/>(NSL-KDD / CICIDS2017 / UNSW-NB15)"]
-        A3["Suricata 7.0 IDS<br/>(Live & PCAP Replay)"]
-        A4["Honeypot Listener<br/>(Decoy Services)"]
+        A3["Live Scapy Sniffer<br/>(Wi-Fi / Hotspot / Ethernet)"]
+        A4["Suricata 7.0 IDS<br/>(Live IPv4 & PCAP Replay)"]
+        A5["TCP Honeypot Listener<br/>(0.0.0.0:8899 Decoy)"]
+        A6["External Threat Ingest API<br/>(POST /alerts/ingest)"]
     end
 
     %% ADAPTER & NORMALIZATION
-    subgraph S2["2. Validation & Normalization"]
-        B1["Dataset Adapter<br/>(Schema Detection)"]
-        B2["Case-Insensitive Header Mapping<br/>& Name Normalization"]
-        B3["Display Metadata Frame<br/>(IPs, Ports, Timestamps)"]
-        B4["Clean Feature Matrix<br/>(Identifiers Dropped)"]
+    subgraph S2["2. Validation & Feature Extraction"]
+        B1["Dataset Adapter & Schemas<br/>(Case-Insensitive Mapping)"]
+        B2["LiveConnectionTracker<br/>(Bidirectional 5-Tuple & 6s Flush)"]
+        B3["Display Metadata Frame<br/>(Real/Simulated IPs, Ports)"]
+        B4["Clean Feature Matrix<br/>(41 Features / Identifiers Dropped)"]
     end
 
     %% ML INFERENCE
-    subgraph S3["3. Classical ML Detection Engine"]
-        C1{"Schema Type?"}
-        C2["NSL-KDD / CICIDS2017 Pipeline<br/>(Scaler + OHE → 122 dims)"]
-        C3["XGBoost Model #1<br/>(classical_baseline_model.joblib)"]
-        C4["UNSW-NB15 Shared-Feature Pipeline<br/>(41 features)"]
-        C5["XGBoost Model #2<br/>(unsw_nb15_xgb.joblib)"]
-        C6["Signature / Honeypot Ingest<br/>(Bypass ML Classifier)"]
+    subgraph S3["3. ML & Signature Detection Engine"]
+        C1{"Ingestion Path?"}
+        C2["NSL-KDD / CIC / Live Pipeline<br/>(Scaler + OHE → 122 dims)"]
+        C3["XGBoost / Random Forest<br/>(classical_baseline / classical_rf)"]
+        C4["UNSW-NB15 Shared Pipeline<br/>(41 features)"]
+        C5["UNSW XGBoost Model<br/>(unsw_nb15_xgb.joblib)"]
+        C6["Suricata / Honeypot<br/>(Always Flagged → Skip ML)"]
     end
 
     %% ENRICHMENT
-    subgraph S4["4. Threat Intel & Enrichment"]
+    subgraph S4["4. Threat Intel & Enrichment (Normal + Anomaly)"]
         D1["YARA Signatures Engine<br/>(rules.yar)"]
-        D2["GeoIP & AbuseIPDB<br/>(IP Reputation & Coordinates)"]
+        D2["GeoIP + Local-Subnet & AbuseIPDB<br/>(Single + Batch /batch Pre-Warm)"]
         D3["MITRE ATT&CK Mapper<br/>(Technique IDs & Tactics)"]
     end
 
     %% AGENTIC AI
-    subgraph S5["5. Agentic AI Pipeline (LangGraph)"]
-        E1["Triage Node<br/>(Situational English Explanation)"]
+    subgraph S5["5. Agentic AI Pipeline (LangGraph + Fallback)"]
+        E1["Triage Node<br/>(Plain-English Explanation)"]
         E2["Severity Node<br/>(Low / Medium / High / Critical)"]
         E3["Response Node<br/>(Recommended SOC Action)"]
+        E4["Heuristic Triage Fallback<br/>(Auto on Groq 429 / Offline)"]
     end
 
     %% RISK & STORAGE
     subgraph S6["6. Risk Engine & Persistence"]
         F1["5-Signal Risk Formula<br/>(Weighted 0–100 Score)"]
         F2["MongoDB Event Store<br/>(Atomic State Transitions)"]
-        F3["FastAPI WebSocket Server<br/>(Real-Time Event Stream)"]
+        F3["FastAPI WebSocket Server<br/>(/ws Real-Time Stream)"]
     end
 
     %% DASHBOARD & HITL
     subgraph S7["7. SOC Analyst Operations (HITL)"]
-        G1["Live Dashboard Feed<br/>(Next.js 16 + React 19)"]
-        G2["One-Click Actions<br/>(Approve / Reject / Isolate Host)"]
-        G3["Double-Approval Guard<br/>(Audit Trail & Conflict Protection)"]
+        G1["Interactive Dashboard<br/>(Next.js 16 + Charts + Threat Map)"]
+        G2["One-Click Actions<br/>(Approve / Investigate / Reject / FP)"]
+        G3["Double-Approval Guard<br/>(Audit Trail & 409 Conflict Guard)"]
     end
 
-    %% Connections
     A1 --> B1
     A2 --> B1
-    A3 -->|"eve.json Alerts"| C6
-    A4 -->|"Decoy Connection"| C6
+    A3 -->|"Npcap Raw Packets"| B2
+    A4 -->|"eve.json Alerts"| C6
+    A5 -->|"Decoy Payload Probe"| C6
+    A6 -->|"Preset / Raw Event"| B4
 
-    B1 --> B2
+    B1 --> B3
+    B1 --> B4
     B2 --> B3
     B2 --> B4
 
     B4 --> C1
-    C1 -->|"NSL / CIC"| C2 --> C3
+    C1 -->|"NSL / CIC / Live / API"| C2 --> C3
     C1 -->|"UNSW-NB15"| C4 --> C5
 
-    C3 -->|"Anomaly Detected"| D1
-    C5 -->|"Anomaly Detected"| D1
+    C3 -->|"Anomaly or Normal"| D1
+    C5 -->|"Anomaly or Normal"| D1
     C6 --> D1
 
-    D1 --> D2 --> D3 --> E1
-    E1 --> E2 --> E3 --> F1
+    D1 --> D2 --> D3
+    D3 -->|"Flagged Threat"| E1 --> E2 --> E3 --> F1
+    E1 -.->|"LLM Unavailable / 429"| E4 --> F1
+    D3 -.->|"Normal Event (GeoIP Stream)"| F3
     F1 --> F2 --> F3 --> G1
-    B3 -.->|"Display Real Source IP"| G1
-    G1 --> G2 --> G3 -->|"State Update"| F2
+    B3 -.->|"Preserve Real IP"| G1
+    G1 --> G2 --> G3 -->|"Atomic Update"| F2
 
     classDef ing fill:#1e293b,stroke:#3b82f6,color:#fff;
     classDef adp fill:#0f172a,stroke:#06b6d4,color:#fff;
@@ -123,11 +130,11 @@ flowchart TD
     classDef rsk fill:#14532d,stroke:#22c55e,color:#fff;
     classDef soc fill:#7f1d1d,stroke:#ef4444,color:#fff;
 
-    class A1,A2,A3,A4 ing;
+    class A1,A2,A3,A4,A5,A6 ing;
     class B1,B2,B3,B4 adp;
     class C1,C2,C3,C4,C5,C6 ml;
     class D1,D2,D3 ti;
-    class E1,E2,E3 ai;
+    class E1,E2,E3,E4 ai;
     class F1,F2,F3 rsk;
     class G1,G2,G3 soc;
 ```
@@ -136,51 +143,50 @@ flowchart TD
 
 ## ⚙️ Detailed Flow of Each Stage
 
-### 1. Ingestion & Multi-Format Adaptation
-SentinelAI supports four parallel ingestion pipelines:
-1. **Multi-Schema Dataset Upload (`/dataset/upload`)**: Allows SOC analysts to ingest network telemetry in multiple industry formats:
-   - **NSL-KDD (41 canonical columns)**: Directly mapped.
-   - **CICIDS2017 (80+ columns)**: Flow-meter headers mapped to canonical behavioral features.
-   - **UNSW-NB15 (Full-File Layout - 49 columns)**: Detected case-insensitively (`srcip`, `sport`, `dstip`, `dsport`, `proto`, `state`, `dur`, `sbytes`, `dbytes`, `attack_cat`, `label`).
-   - **UNSW-NB15 (Training-Set Layout - 45 columns)**: Detected case-insensitively.
-2. **Canonical Normalization**:
-   - Column renaming: `Sload`→`sload`, `Spkts`→`spkts`, `res_bdy_len`→`response_body_len`, `smeansz`→`smean`, `Sjit`→`sjit`, `Sintpkt`→`sinpkt`, etc.
-   - Attack categories cleaned: whitespace stripped, spelling variants unified (`Backdoor` → `Backdoors`), blanks filled with `"Normal"`.
-3. **Display vs. Feature Separation**:
-   - High-cardinality identifiers (`srcip`, `dstip`, `sport`, `dsport`, `Stime`, `Ltime`, `id`, `rate`) are removed from model features to prevent overfitting or inventing artificial rate features.
-   - IPs and ports are retained in a dedicated `display_df` so the SOC alert table clearly presents the real source IP (e.g. `59.166.4.14`).
+### 1. Six Parallel Ingestion Pipelines
+1. **Multi-Schema Dataset Upload (`/dataset/upload`)**: Supports **NSL-KDD** (41 columns), **CICIDS2017** (80+ flow headers), **UNSW-NB15 Full-File Layout** (49 columns preserving `srcip`, `dstip`, `sport`, `dsport`, `attack_cat`), and **UNSW-NB15 Training-Set Layout** (45 columns). Pre-warms GeoIP in batches via `ip-api.com/batch` for both flagged anomalies and normal traffic.
+2. **Live Packet Sniffer (`/live/start` via Scapy + Npcap)**: Captures live IPv4 TCP/UDP/ICMP flows across Wi-Fi, Ethernet, or Windows Mobile Hotspot (`Microsoft Wi-Fi Direct Virtual Adapter`). `LiveConnectionTracker` aggregates bidirectional 5-tuples, skips orphan mid-stream `RST`/`FIN+ACK` teardowns from pre-existing sockets, separates `REJ` (`rerror_rate`) from `S0` (`serror_rate`), flushes half-open `S0`/ICMP/UDP flows after 6s (idle timeout 15s), and runs XGBoost + YARA in real time.
+3. **Suricata 7.0 IDS (`/suricata/start`)**: Automatically resolves Windows friendly adapter names (e.g., `Wi-Fi`) to their IPv4 addresses—or accepts an explicit IPv4 bind address (`10.175.70.180`, `192.168.137.1`)—to load 47 Emerging Threats rule files (47,887 signatures) and tail `eve.json`.
+4. **TCP Honeypot (`0.0.0.0:8899`, `/honeypot/start`)**: Binds all interfaces so external LAN/Hotspot devices can be caught directly when probing decoy port `8899`, logging payloads (`honeypot_events.json` / MongoDB) and skipping ML directly to triage.
+5. **External Threat & Device Ingestion (`POST /alerts/ingest` + `GET /network/host-info`)**: Discovers host LAN/Hotspot IPs and accepts custom remote source IPs and attack presets (`port_scan`, `syn_flood`, `brute_force`, `exfiltration`, `privilege_escalation`, `c2_beacon`) from external scripts, SIEMs, or the dashboard's **External Attack / Simulate** modal.
+6. **Benchmark Replay (`/replay/start`)**: Streams `KDDTest+` flows over WebSocket with GeoIP enrichment on both anomalous and normal rows.
 
-### 2. Dual-Engine Machine Learning Detection
-- **NSL-KDD / CICIDS2017**: Uses `classical_baseline_model.joblib` with `scaler.joblib` and `encoder.joblib` (41 features expanded to 122 one-hot encoded dimensions).
-- **UNSW-NB15**: Uses the dedicated `unsw_nb15_xgb.joblib` retrained on the **41 shared features** of both UNSW layouts without `rate`.
-  - Accuracy: **97.50%** | Precision: **98.36%** | Recall: **97.08%** | F1: **97.71%**.
-- **Signature & Honeypot Ingestion**: Suricata `eve.json` alerts (Emerging Threats rules) and honeypot connections are already verified security events and bypass the statistical ML model directly to triage.
+### 2. Multi-Model ML & Signature Detection Engine
+| Model / Engine | Artifact | Scope & Saved Benchmark Metrics |
+|---|---|---|
+| **XGBoost (Baseline)** | `ml/results/classical_baseline_model.joblib` | NSL-KDD / CICIDS2017 / Live Sniffer (122 OHE+scaled features) — Accuracy **79.64%**, Precision **96.90%**, Recall **66.35%**, F1 **78.77%** (CV Mean **99.91%**) |
+| **Random Forest** | `ml/results/classical_rf_model.joblib` | Alternate NSL-KDD / Upload classifier — Accuracy **76.69%**, Precision **96.79%**, Recall **61.07%**, F1 **74.89%** (CV Mean **99.84%**) |
+| **UNSW-NB15 XGBoost** | `ml/results/unsw_nb15_xgb.joblib` | Dual-layout UNSW-NB15 pipeline (41 shared features without `rate`) — Accuracy **97.50%**, Precision **98.36%**, Recall **97.08%**, F1 **97.71%** (**88.60%** on 1,000-row validation samples) |
+| **Quantum VQC (R&D)** | `ml/results/quantum_metrics.json` | 4-qubit PennyLane VQC experimental benchmark — Accuracy **62.14%**, Precision **95.19%**, Recall **35.28%**, F1 **51.48%** |
+| **YARA Signatures** | `ml/signatures/rules.yar` | Scans serialized NSL-KDD fields (`SYN_Flood_Pattern`, `Multi_Host_Reconnaissance`, `SSH_Brute_Force`, `Telnet_Root_Access`, `Large_Outbound_Transfer`, `ICMP_Unusual_Bytes`, `FTP_Failed_Connection`, `HTTP_Privilege_Escalation`) |
 
-### 3. Contextual Enrichment & Threat Intelligence
-- **YARA Signature Matching**: Scans packet metadata against custom `rules.yar` signatures (e.g., Mirai botnet headers, port sweeps, brute-force indicators).
-- **IP Reputation & Geolocation**: Looks up the external or simulated source IP via AbuseIPDB and GeoIP for geographic coordinates and confidence scores.
-- **MITRE ATT&CK Mapping**: Maps network behavior to ATT&CK Technique IDs (e.g., **T1498** Network DoS, **T1046** Network Service Scanning, **T1110** Brute Force, **T1041** Exfiltration Over C2).
+### 3. GeoIP, Local-Subnet & Threat Intelligence
+- **Universal Enrichment (Normal & Anomaly):** `_enrich_event_safe` and `enrich_ips_batch` populate `source_ip` and `ip_enrichment` for both flagged threats and benign `normal` traffic.
+- **Public & Local-Subnet Classification (`enrichment.py`):** Public IPs query `ip-api.com` (with `/batch` support for CSV uploads) and optional AbuseIPDB reputation; RFC 1918 private, Hotspot (`192.168.137.x`), link-local, and loopback IPs resolve locally as `local-subnet` (`Local / Private Network`) without external errors.
+- **MITRE ATT&CK Mapper:** Deterministically tags ATT&CK techniques (e.g., `T1046` Network Service Discovery, `T1498` Network DoS, `T1110` Brute Force, `T1041` Exfiltration Over C2 Channel, `T1068` Exploitation for Privilege Escalation, `T1059` Command & Scripting Interpreter).
 
-### 4. LangGraph Multi-Agent Triage Pipeline
-Built on **LangGraph** and powered by Groq LLMs (with deterministic rule-based heuristic fallbacks for high-throughput batch uploads):
-1. **Triage Node**: Synthesizes event telemetry, protocols, and payload volumes into an intuitive plain-English narrative describing what occurred and why it is suspicious.
-2. **Severity Node**: Assigns calibrated severity (`Low`, `Medium`, `High`, `Critical`) with explicit justification.
-3. **Response Node**: Recommends defensive SOC actions (`block_ip`, `isolate_host`, `flag_for_review`, or `no_action`).
+### 4. LangGraph Multi-Agent Pipeline & Automatic Heuristic Fallback
+Built on **LangGraph** and Groq LLMs:
+1. **Triage Node**: Writes plain-English **What happened** explanations free of raw column jargon.
+2. **Severity Node**: Assigns calibrated severity (`Low`, `Medium`, `High`, `Critical`) and **Why it matters** justification.
+3. **Response Node**: Recommends one SOC action (`block_ip`, `isolate_host`, `flag_for_review`, `no_action`).
+4. **Automatic Fallback (`run_pipeline` → `heuristic_triage`)**: If Groq returns an error (such as HTTP `429` daily RPD limit) or an incomplete/offline state, `run_pipeline()` automatically falls back to `heuristic_triage()`—including dedicated `honeypot_meta`, `suricata_meta`, and `live_capture` rules—so alerts never show `UNKNOWN` or `"Skipped due to upstream error."`.
 
 ### 5. 5-Signal Deterministic Risk Scoring
-Calculates a balanced composite risk score between 0 and 100 using a 5-signal weighted formula:
+Calculates a composite score between `0` and `100` in [risk_scoring.py](file:///c:/Users/User/Downloads/SentinelAI/backend/risk_scoring.py):
 
 $$\text{Risk Score} = 0.30 \cdot S_{\text{ML}} + 0.25 \cdot S_{\text{LLM}} + 0.20 \cdot S_{\text{YARA}} + 0.15 \cdot S_{\text{Reputation}} + 0.10 \cdot S_{\text{Asset}}$$
 
-- **$0–39$**: Low Risk (Monitor)
-- **$40–69$**: Medium Risk (Flag for Review)
-- **$70–84$**: High Risk (Immediate Analyst Triage)
-- **$85–100$**: Critical Risk (Automated / Rapid Containment)
+- **`0–39`**: `LOW` Risk (Monitor)
+- **`40–69`**: `MEDIUM` Risk (Flag for Review)
+- **`70–84`**: `HIGH` Risk (Immediate Analyst Triage)
+- **`85–100`**: `CRITICAL` Risk (Automated / Rapid Containment)
 
-### 6. Human-in-the-Loop (HITL) Governance
-- Alerts stream in real-time over WebSocket to the Next.js dashboard.
-- SOC analysts can **Approve** (initiates containment action), **Reject** (marks as false positive), or **Investigate**.
-- **Double-Approval Guard**: MongoDB atomic update guarantees that an alert cannot be approved or rejected more than once, returning HTTP `409 Conflict` on race conditions.
+### 6. Upgraded Interactive Dashboard & Governance (HITL)
+- **Landing Showcase:** Interactive 4-scenario **SOC Triage Simulator**, benchmark comparison charts, light/dark theme switcher (with pre-paint FOUC prevention), and navigation back via `SentinelLogo`.
+- **Threat Analytics & Visuals:** Recharts dashboards (`SeverityDonutChart`, `SourceBarChart`, `EventTimelineChart`, `RiskComparisonRadar`, `MitreAttackChart`, `TopAttackersPanel`) plus live **Global Threat Map**.
+- **Live Feed Controls:** Filter pills (`All`, `Flagged`, `Pending`, `Critical / High`), instant search box, expandable **Show technical details** (`EnrichmentPanel`, `HoneypotProbePanel`, `SuricataAlertPanel`, `LiveTrafficMetaPanel`, raw features), and **External Attack / Simulate** modal.
+- **Double-Approval Guard:** MongoDB atomic updates prevent duplicate approvals/rejections, returning HTTP `409 Conflict` on races.
 
 ---
 
@@ -188,23 +194,23 @@ $$\text{Risk Score} = 0.30 \cdot S_{\text{ML}} + 0.25 \cdot S_{\text{LLM}} + 0.2
 
 | Layer | Technology | Purpose |
 |---|---|---|
-| **Frontend** | Next.js 16, React 19, TypeScript, Tailwind CSS, shadcn/ui, Framer Motion | SOC dashboard, live alert table, MITRE view, dataset upload UI |
-| **Backend** | FastAPI, Uvicorn, WebSockets, Pydantic | High-performance async REST API, real-time WebSocket broadcasting |
-| **Agentic AI** | LangGraph, LangChain, Groq LLMs | Multi-agent reasoning pipeline (Triage, Severity, Response nodes) |
-| **Detection Models** | XGBoost, scikit-learn, joblib | Production intrusion detection (`classical_baseline_model`, `unsw_nb15_xgb`) |
-| **Threat Intel** | YARA, MITRE ATT&CK, AbuseIPDB, GeoIP | Contextual enrichment and signature matching |
-| **IDS Engine** | Suricata 7.0, Emerging Threats Open | Live capture & PCAP replay (47,000+ signatures) |
-| **Database** | MongoDB 7, Motor (async driver) | Document store for alert events, audit trails, and risk analytics |
-| **Auth & Security** | JWT (HS256), passlib (bcrypt), RBAC | Role-based authentication (Viewer, Analyst, Admin) |
+| **Frontend** | Next.js 16, React 19, TypeScript, Tailwind CSS v4, Recharts, Three.js / React Three Fiber, Framer Motion | Landing showcase, SOC dashboard, analytics charts, 3D threat visuals, light/dark themes |
+| **Backend** | FastAPI, Uvicorn, WebSockets, Pydantic, `httpx` | Async REST API, real-time `/ws` event stream, GeoIP batch/single enrichment |
+| **Agentic AI** | LangGraph, `langchain-groq`, deterministic `heuristic_triage` | Multi-node reasoning pipeline with resilient fallback |
+| **Detection Models** | XGBoost, scikit-learn, joblib, PennyLane (R&D) | `classical_baseline_model`, `classical_rf_model`, `unsw_nb15_xgb`, Quantum VQC metrics |
+| **Live Capture & IDS** | Scapy (Npcap on Windows), Suricata 7.0, YARA | Wi-Fi/Hotspot packet sniffing, `eve.json` IDS ingestion, decoy honeypot, `rules.yar` |
+| **Database** | MongoDB 7, Motor (async driver) | Event persistence, atomic HITL resolution states, user accounts |
+| **Auth & Security** | JWT (`python-jose` HS256), `bcrypt`, RBAC | Role-based endpoints (`viewer < analyst < admin`) and WS token validation |
 
 ---
 
 ## 🚀 Quick Start Guide
 
 ### 1. Prerequisites
-- **Python 3.10+**
+- **Python 3.10+** (verified on Python 3.13)
 - **Node.js 18+ LTS**
-- **MongoDB 7+** (Local service or Docker)
+- **MongoDB 7+** (local service on `mongodb://localhost:27017` or Docker)
+- *(Windows Live Capture / Suricata)* **Npcap** service running (and optional **Suricata 7.0** with `SURICATA_BIN` / `SURICATA_CONFIG`)
 
 ### 2. Clone the Repository
 ```bash
@@ -212,11 +218,11 @@ git clone https://github.com/Yateesh0313/-SentinelAI-An-Agentic-AI-Based-Alert-T
 cd -SentinelAI-An-Agentic-AI-Based-Alert-Triage-and-Response-Assistant-for-Network-Security
 ```
 
-### 3. Start Database (Docker)
+### 3. Start Database
 ```bash
 docker compose up -d
+# Or start your local MongoDB service on mongodb://localhost:27017
 ```
-*Or ensure a local MongoDB instance is active on `mongodb://localhost:27017`.*
 
 ### 4. Backend Setup
 ```bash
@@ -227,20 +233,21 @@ pip install -r requirements.txt
 Create `backend/.env`:
 ```env
 JWT_SECRET=your-super-secret-jwt-key-minimum-64-characters-long
-RESEARCH_MODE=false
+RESEARCH_MODE=true
 MONGODB_URI=mongodb://localhost:27017
 ABUSEIPDB_API_KEY=your_abuseipdb_key_optional
 ```
+*(Set `RESEARCH_MODE=true` to enable Live Honeypot, Replay, and Suricata endpoints; use `--host 0.0.0.0` so remote LAN/Hotspot devices can reach the sensor.)*
 
-Start the FastAPI server:
+Start the FastAPI server from the repository root:
 ```bash
-python -m uvicorn main:app --port 8000 --reload
+python -m uvicorn main:app --app-dir backend --port 8000 --host 0.0.0.0
 ```
 API runs at **http://127.0.0.1:8000** (Swagger docs at `/docs`).
 
 ### 5. Agents Setup (Agentic Pipeline)
 ```bash
-cd ../agents
+cd agents
 pip install -r requirements.txt
 ```
 
@@ -249,73 +256,92 @@ Create `agents/.env`:
 GROQ_API_KEY=your_groq_api_key_here
 GROQ_MODEL=qwen/qwen3.6-27b
 ```
+*(If `GROQ_API_KEY` is omitted or rate-limited at runtime, `run_pipeline()` automatically uses `heuristic_triage()`.)*
 
 ### 6. Frontend Setup
 ```bash
-cd ../frontend
+cd frontend
 npm install
-npm run dev
+npx next dev -H 0.0.0.0 -p 3000
 ```
-Open **http://localhost:3000** in your browser.
+Open **http://localhost:3000** (landing page) or **http://localhost:3000/dashboard** in your browser. *(On Windows behind custom corporate proxies, build production bundles with `npx next build --webpack`.)*
 
 ### 7. Instant Demo Seeding
-To populate the SOC dashboard with realistic, pre-triaged alerts across all severity tiers:
 ```bash
 python scripts/seed_demo.py
 ```
-This generates 28 curated events with MITRE ATT&CK tags, risk scores, and detailed triage summaries.
+
+---
+
+## 🌐 Multi-Device Testing (Wi-Fi / Mobile Hotspot, Live Sniffer & Suricata)
+
+1. **Firewall on Host Windows PC (one-time elevated PowerShell) for cross-device tests:**
+   ```powershell
+   New-NetFirewallRule -DisplayName "SentinelAI Hotspot Lab" -Direction Inbound -Protocol TCP -LocalPort 8000,8899 -Action Allow -Profile Any
+   New-NetFirewallRule -DisplayName "SentinelAI Hotspot ICMP" -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any
+   ```
+2. **Live Sniffer on Hotspot / Wi-Fi:**
+   - Enable Windows **Mobile Hotspot** (creates `Local Area Connection* ...`, typically `192.168.137.1`) or use your **Wi-Fi** adapter.
+   - Click **↻** next to **Adapter:** in **Live Network Traffic Capture**, select the active Hotspot/Wi-Fi interface, click **Start Sniffing**, and optionally select the **Flagged** filter pill to hide benign background flows.
+3. **Suricata 7.0 by IPv4 Address (Windows):**
+   - Select your active adapter IP (`Wi-Fi` or Hotspot IP) or type the IPv4 address directly into `#suricata-ip-input` and click **🛡️ Start Suricata** (wait ~5–6s for rule compilation).
+   - *LAN Note:* Default Emerging Threats rules use `EXTERNAL_NET: "!$HOME_NET"`; payloads matching `any any -> any any` (such as `SID 2100498` via `curl http://<HOST_IP>:8899/?cmd=uid=0(root)`) fire across LAN/Hotspot without modifying `suricata.yaml`.
+4. **Push Simulated / Remote Alerts from Another PC (`POST /alerts/ingest`):**
+   - Click **`🎯 External Attack / Simulate`** in the dashboard for detected LAN/Hotspot IPs and copy-ready `curl` / `nmap` / PowerShell commands, or authenticate via `/auth/login` and POST to `/alerts/ingest`.
 
 ---
 
 ## 🔐 Role-Based Access Control (RBAC)
 
-SentinelAI enforces role hierarchy across all API endpoints:
-
 | Role | Permissions |
 |---|---|
-| **Viewer** | Read-only access to dashboard statistics, MITRE ATT&CK coverage, and public config. |
-| **Analyst** | All Viewer privileges + Dataset Upload, Replay Controls, Alert Triage, Approve/Reject Actions. |
-| **Admin** | All Analyst privileges + CSV Security Audit Logs, User Role Management, System Diagnostics. |
+| **Viewer** | Read-only access to dashboard statistics, pending/history listings, host info, MITRE ATT&CK coverage, and public config. |
+| **Analyst** | All Viewer privileges + Dataset Upload, Replay, Live Capture, Suricata, Honeypot, External Alert Ingest, Approve/Reject/Investigate/FP actions. |
+| **Admin** | All Analyst privileges + CSV Security Audit Log listing and export. |
 
-### User Management & Demo Data Seeding
-To create user accounts, run `scripts/create_user.py <username> <password> <viewer|analyst|admin>`. To populate sample alerts, run `scripts/seed_demo.py`.
+Create accounts with `scripts/create_user.py <username> <password> <viewer|analyst|admin>` (`/auth/register` always creates `viewer` accounts).
 
 ---
 
-## 📡 REST API Reference
+## 📡 REST & WebSocket API Reference
 
 | Method | Endpoint | Min Role | Description |
 |---|---|---|---|
 | `POST` | `/auth/login` | Public | Authenticates user; returns JWT Bearer token |
-| `POST` | `/auth/register` | Public | Registers a new SOC analyst user |
-| `GET` | `/health` | Public | System health and loaded ML models status |
-| `GET` | `/config/mode` | Public | Current operation mode (Demo vs Research) |
-| `POST` | `/dataset/upload` | **Analyst** | Uploads & processes CSV datasets (NSL-KDD, CICIDS2017, UNSW-NB15) |
+| `POST` | `/auth/register` | Public | Registers a new `viewer` account |
+| `GET` | `/health` | Public | System health and status check |
+| `GET` | `/config/mode` | Public | Current `RESEARCH_MODE` status |
+| `POST` | `/detect` | **Authenticated** | Single-event ML + YARA inference |
+| `POST` | `/triage` | **Analyst** | Full detection, agent triage, GeoIP, risk score, and persistence |
+| `POST` | `/alerts/ingest` | **Analyst** | External device/IP threat submission (custom IP + attack preset or raw features) |
+| `GET` | `/network/host-info` | **Authenticated** | Lists active LAN/Hotspot IPv4 addresses and listening ports (`8000`, `8899`) |
+| `POST` | `/dataset/upload` | **Analyst** | Uploads & processes NSL-KDD, CICIDS2017, or UNSW-NB15 CSV with batch GeoIP |
 | `GET` | `/dataset/sample/{template}` | Public | Downloads reference templates (`nsl`, `cic`, `unsw`, `unsw_full`) |
-| `GET` | `/events/pending` | **Authenticated** | Lists alerts awaiting SOC analyst action |
-| `GET` | `/events/history` | **Authenticated** | Retrieves resolved/audited events |
-| `POST` | `/events/{id}/approve` | **Analyst** | Approves recommended mitigation action |
-| `POST` | `/events/{id}/reject` | **Analyst** | Rejects alert as false positive |
-| `GET` | `/logs/csv/list` | **Admin** | Lists security log files available for export |
-| `GET` | `/logs/download-csv` | **Admin** | Exports audit trail to CSV format |
-| `WS` | `/ws` | **Authenticated** | Real-time WebSocket live alert stream (token query param required) |
+| `POST` | `/live/start` · `/live/stop` | **Analyst** | Starts/stops Scapy live packet sniffer on selected adapter |
+| `GET` | `/live/interfaces` · `/live/status` | **Authenticated** | Lists Wi-Fi/Hotspot/Ethernet adapters and sniffer counters |
+| `POST` | `/suricata/start` · `/suricata/stop` | **Analyst** | Starts/stops Suricata IDS (`RESEARCH_MODE`, resolves Windows adapter names to IPv4) |
+| `GET` | `/interfaces` · `/suricata/status` | **Authenticated** | Lists capture interfaces and Suricata `evt/min` telemetry |
+| `POST` | `/honeypot/start` · `/honeypot/stop` | **Analyst** | Starts/stops decoy TCP honeypot on `0.0.0.0:8899` (`RESEARCH_MODE`) |
+| `GET` | `/events/pending` · `/events/history` · `/events/filter` | **Authenticated** | Lists pending, resolved, or filtered events |
+| `POST` | `/events/{id}/approve` · `reject` · `investigate` · `false_positive` | **Analyst** | Updates analyst decision atomically with double-approval guard |
+| `GET` | `/logs/csv/list` · `/logs/export/csv/{source}` · `/logs/download-csv` | **Admin** | Lists, generates, and downloads Suricata/Honeypot CSV audit exports |
+| `WS` | `/ws?token=<JWT>` | **Authenticated** | Real-time WebSocket live alert & status stream |
 
 ---
 
 ## 🧪 Automated Test Suite
 
-Run the full pytest suite:
+Run the full suite:
 ```bash
 python -m pytest tests/ -v
 ```
 
-**57 automated tests passed (100% passing)** covering:
-- Dual UNSW-NB15 schema detection (full 49-col layout and 45-col training layout).
-- Normalization and sanitization of `attack_cat` and feature headers.
-- Multi-role JWT authentication and RBAC boundary enforcement (401, 403, 200).
-- Atomic state transitions protecting against race-condition double-approvals.
-- YARA signature matches and MITRE ATT&CK heuristic mappings.
-- 5-signal risk scoring boundary verifications.
+**115 automated tests passed** across 14 test suites covering:
+- Dual UNSW-NB15 schema detection, NSL-KDD / CICIDS2017 column mapping, and batch GeoIP enrichment on normal + anomalous upload rows (`test_dataset_upload.py`, `test_preprocessing.py`, `test_convert_arff_to_csv.py`).
+- Multi-role JWT authentication and RBAC enforcement (`test_auth_rbac.py`) plus atomic MongoDB double-approval guards (`test_approval_guard.py`).
+- External threat ingestion, attack presets, `LiveConnectionTracker` bidirectional / orphan-teardown / `REJ` handling, and `local-subnet` GeoIP (`test_external_ingest.py`).
+- Suricata PCAP replay, Windows IPv4 target resolution, honeypot & Groq `429` heuristic fallback (`test_suricata.py`, `test_suricata_triage.py`, `test_integration.py`, `test_interface_detect.py`).
+- YARA signature rules & false-positive checks (`test_matchers.py`), 5-signal risk scoring (`test_risk_scoring.py`), CSV exports (`test_csv_export.py`), and Next.js production build smoke checks (`test_frontend_smoke.py`).
 
 ---
 
