@@ -147,7 +147,7 @@ flowchart TD
 1. **Multi-Schema Dataset Upload (`/dataset/upload`)**: Supports **NSL-KDD** (41 columns), **CICIDS2017** (80+ flow headers), **UNSW-NB15 Full-File Layout** (49 columns preserving `srcip`, `dstip`, `sport`, `dsport`, `attack_cat`), and **UNSW-NB15 Training-Set Layout** (45 columns). Pre-warms GeoIP in batches via `ip-api.com/batch` for both flagged anomalies and normal traffic.
 2. **Live Packet Sniffer (`/live/start` via Scapy + Npcap)**: Captures live IPv4 TCP/UDP/ICMP flows across Wi-Fi, Ethernet, or Windows Mobile Hotspot (`Microsoft Wi-Fi Direct Virtual Adapter`). `LiveConnectionTracker` aggregates bidirectional 5-tuples, skips orphan mid-stream `RST`/`FIN+ACK` teardowns from pre-existing sockets, separates `REJ` (`rerror_rate`) from `S0` (`serror_rate`), flushes half-open `S0`/ICMP/UDP flows after 6s (idle timeout 15s), and runs XGBoost + YARA in real time.
 3. **Suricata 7.0 IDS (`/suricata/start`)**: Automatically resolves Windows friendly adapter names (e.g., `Wi-Fi`) to their IPv4 addresses—or accepts an explicit IPv4 bind address (`10.175.70.180`, `192.168.137.1`)—to load 47 Emerging Threats rule files (47,887 signatures) and tail `eve.json`.
-4. **TCP Honeypot (`0.0.0.0:8899`, `/honeypot/start`)**: Binds all interfaces so external LAN/Hotspot devices can be caught directly when probing decoy port `8899`, logging payloads (`honeypot_events.json` / MongoDB) and skipping ML directly to triage.
+4. **TCP Honeypot (`0.0.0.0:8899` via `/honeypot/start`)**: `HoneypotListener` ([ml/honeypot/listener.py](ml/honeypot/listener.py)) defaults safely to `127.0.0.1` standalone, while `POST /honeypot/start` passes `host="0.0.0.0"` by default (overridable via `?host=127.0.0.1`) so external LAN/Hotspot/phone devices can be caught directly when probing decoy port `8899`, logging payloads (`honeypot_events.json` / MongoDB) and skipping ML directly to triage.
 5. **External Threat & Device Ingestion (`POST /alerts/ingest` + `GET /network/host-info`)**: Discovers host LAN/Hotspot IPs and accepts custom remote source IPs and attack presets (`port_scan`, `syn_flood`, `brute_force`, `exfiltration`, `privilege_escalation`, `c2_beacon`) from external scripts, SIEMs, or the dashboard's **External Attack / Simulate** modal.
 6. **Benchmark Replay (`/replay/start`)**: Streams `KDDTest+` flows over WebSocket with GeoIP enrichment on both anomalous and normal rows.
 
@@ -156,7 +156,7 @@ flowchart TD
 |---|---|---|
 | **XGBoost (Baseline)** | `ml/results/classical_baseline_model.joblib` | NSL-KDD / CICIDS2017 / Live Sniffer (122 OHE+scaled features) — Accuracy **79.64%**, Precision **96.90%**, Recall **66.35%**, F1 **78.77%** (CV Mean **99.91%**) |
 | **Random Forest** | `ml/results/classical_rf_model.joblib` | Alternate NSL-KDD / Upload classifier — Accuracy **76.69%**, Precision **96.79%**, Recall **61.07%**, F1 **74.89%** (CV Mean **99.84%**) |
-| **UNSW-NB15 XGBoost** | `ml/results/unsw_nb15_xgb.joblib` | Dual-layout UNSW-NB15 pipeline (41 shared features without `rate`) — Accuracy **97.50%**, Precision **98.36%**, Recall **97.08%**, F1 **97.71%** (**88.60%** on 1,000-row validation samples) |
+| **UNSW-NB15 XGBoost** | `ml/results/unsw_nb15_xgb.joblib` | Dual-layout UNSW-NB15 pipeline (41 shared features without `rate`) — Accuracy **97.50%**, Precision **98.36%**, Recall **97.08%**, F1 **97.71%** |
 | **Quantum VQC (R&D)** | `ml/results/quantum_metrics.json` | 4-qubit PennyLane VQC experimental benchmark — Accuracy **62.14%**, Precision **95.19%**, Recall **35.28%**, F1 **51.48%** |
 | **YARA Signatures** | `ml/signatures/rules.yar` | Scans serialized NSL-KDD fields (`SYN_Flood_Pattern`, `Multi_Host_Reconnaissance`, `SSH_Brute_Force`, `Telnet_Root_Access`, `Large_Outbound_Transfer`, `ICMP_Unusual_Bytes`, `FTP_Failed_Connection`, `HTTP_Privilege_Escalation`) |
 
@@ -173,14 +173,22 @@ Built on **LangGraph** and Groq LLMs:
 4. **Automatic Fallback (`run_pipeline` → `heuristic_triage`)**: If Groq returns an error (such as HTTP `429` daily RPD limit) or an incomplete/offline state, `run_pipeline()` automatically falls back to `heuristic_triage()`—including dedicated `honeypot_meta`, `suricata_meta`, and `live_capture` rules—so alerts never show `UNKNOWN` or `"Skipped due to upstream error."`.
 
 ### 5. 5-Signal Deterministic Risk Scoring
-Calculates a composite score between `0` and `100` in [risk_scoring.py](file:///c:/Users/User/Downloads/SentinelAI/backend/risk_scoring.py):
+Calculates a composite score between `0` and `100` in [backend/risk_scoring.py](backend/risk_scoring.py):
 
-$$\text{Risk Score} = 0.30 \cdot S_{\text{ML}} + 0.25 \cdot S_{\text{LLM}} + 0.20 \cdot S_{\text{YARA}} + 0.15 \cdot S_{\text{Reputation}} + 0.10 \cdot S_{\text{Asset}}$$
+$$\text{Risk Score} = \text{round}\Big(100 \times \big(0.30 \cdot S_{\text{ML}} + 0.25 \cdot S_{\text{Reputation}} + 0.20 \cdot S_{\text{Signature}} + 0.15 \cdot S_{\text{ATT\&CK}} + 0.10 \cdot S_{\text{Source}}\big)\Big)$$
 
-- **`0–39`**: `LOW` Risk (Monitor)
-- **`40–69`**: `MEDIUM` Risk (Flag for Review)
-- **`70–84`**: `HIGH` Risk (Immediate Analyst Triage)
-- **`85–100`**: `CRITICAL` Risk (Automated / Rapid Containment)
+| Signal Key (`risk_signals`) | Weight | Definition in `risk_scoring.py` |
+|---|---|---|
+| `ml_confidence` ($S_{\text{ML}}$) | **0.30** | XGBoost anomaly confidence (`0.0–1.0`; `1 - confidence` for `normal`, capped at `1.0` for `anomaly`, `honeypot`, `suricata_alert`) |
+| `reputation` ($S_{\text{Reputation}}$) | **0.25** | Normalised AbuseIPDB `abuse_confidence_score / 100` (`0.0` for simulated/unknown IPs) |
+| `signature` ($S_{\text{Signature}}$) | **0.20** | Max YARA rule severity matched (`critical=1.0`, `high=0.75`, `medium=0.50`, `low=0.25`, `0.0` if none) |
+| `attack` ($S_{\text{ATT\&CK}}$) | **0.15** | Max MITRE ATT&CK technique danger tier (`0.25–1.0`; unmapped default `0.50`, `0.0` if none) |
+| `source` ($S_{\text{Source}}$) | **0.10** | Detection provenance (`honeypot=1.0`, `suricata=0.80`, `live_capture=0.60`, `replay=0.50`, default `0.40`) |
+
+- **`0–24`**: `LOW` Risk (likely benign or noise)
+- **`25–49`**: `MEDIUM` Risk (worth monitoring; analyst should review)
+- **`50–74`**: `HIGH` Risk (probable threat; recommend response action)
+- **`75–100`**: `CRITICAL` Risk (confirmed or near-certain attack; immediate action)
 
 ### 6. Upgraded Interactive Dashboard & Governance (HITL)
 - **Landing Showcase:** Interactive 4-scenario **SOC Triage Simulator**, benchmark comparison charts, light/dark theme switcher (with pre-paint FOUC prevention), and navigation back via `SentinelLogo`.
@@ -234,7 +242,8 @@ Create `backend/.env`:
 ```env
 JWT_SECRET=your-super-secret-jwt-key-minimum-64-characters-long
 RESEARCH_MODE=true
-MONGODB_URI=mongodb://localhost:27017
+MONGO_URI=mongodb://localhost:27017
+MONGO_DB_NAME=sentinelai
 ABUSEIPDB_API_KEY=your_abuseipdb_key_optional
 ```
 *(Set `RESEARCH_MODE=true` to enable Live Honeypot, Replay, and Suricata endpoints; use `--host 0.0.0.0` so remote LAN/Hotspot devices can reach the sensor.)*
@@ -321,7 +330,7 @@ Create accounts with `scripts/create_user.py <username> <password> <viewer|analy
 | `GET` | `/live/interfaces` · `/live/status` | **Authenticated** | Lists Wi-Fi/Hotspot/Ethernet adapters and sniffer counters |
 | `POST` | `/suricata/start` · `/suricata/stop` | **Analyst** | Starts/stops Suricata IDS (`RESEARCH_MODE`, resolves Windows adapter names to IPv4) |
 | `GET` | `/interfaces` · `/suricata/status` | **Authenticated** | Lists capture interfaces and Suricata `evt/min` telemetry |
-| `POST` | `/honeypot/start` · `/honeypot/stop` | **Analyst** | Starts/stops decoy TCP honeypot on `0.0.0.0:8899` (`RESEARCH_MODE`) |
+| `POST` | `/honeypot/start` · `/honeypot/stop` | **Analyst** | Starts/stops decoy TCP honeypot (`RESEARCH_MODE`; `/honeypot/start` defaults to `host="0.0.0.0"`, `port=8899`; accepts `?host=127.0.0.1`) |
 | `GET` | `/events/pending` · `/events/history` · `/events/filter` | **Authenticated** | Lists pending, resolved, or filtered events |
 | `POST` | `/events/{id}/approve` · `reject` · `investigate` · `false_positive` | **Analyst** | Updates analyst decision atomically with double-approval guard |
 | `GET` | `/logs/csv/list` · `/logs/export/csv/{source}` · `/logs/download-csv` | **Admin** | Lists, generates, and downloads Suricata/Honeypot CSV audit exports |
@@ -333,7 +342,7 @@ Create accounts with `scripts/create_user.py <username> <password> <viewer|analy
 
 Run the full suite:
 ```bash
-python -m pytest tests/ -v
+python -m pytest tests -q
 ```
 
 **115 automated tests passed** across 14 test suites covering:

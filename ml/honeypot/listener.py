@@ -5,9 +5,11 @@ incoming connection.  By definition, any connection to an unadvertised
 honeypot port is suspicious — the honeypot IS the detection signal.
 
 SCOPE LIMIT:
-    Default bind: 127.0.0.1 (localhost ONLY).
-    Do NOT bind to 0.0.0.0 without explicitly understanding what that
-    exposes to your network.  This is a deliberate safety default.
+    Class default bind: 127.0.0.1 (localhost ONLY when instantiated standalone).
+    When started via the FastAPI route ``POST /honeypot/start`` (RESEARCH_MODE
+    only), ``backend/main.py`` passes ``host="0.0.0.0"`` by default so LAN /
+    Hotspot devices can reach port 8899 (pass ``?host=127.0.0.1`` to restrict
+    to localhost only).  Do NOT expose 0.0.0.0 on untrusted networks.
 
 DESIGN — Low-interaction honeypot:
     - Accept -> log first bytes -> close.  That's it.
